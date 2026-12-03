@@ -14,9 +14,6 @@ importers:
 
   packages/bridge:
     dependencies:
-      '@deskpilot/protocol':
-        specifier: workspace:*
-        version: link:../protocol
       qrcode:
         specifier: ^1.5.4
         version: 1.5.4
@@ -27,6 +24,9 @@ importers:
         specifier: ^8.18.1
         version: 8.23.1
     devDependencies:
+      '@deskpilot/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       '@types/node':
         specifier: ^22.14.0
         version: 22.20.7

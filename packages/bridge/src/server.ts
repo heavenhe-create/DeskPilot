@@ -43,7 +43,12 @@ export interface BridgeServerHandle {
 
 function resolveDefaultWebDistDir(): string {
   const thisDir = path.dirname(fileURLToPath(import.meta.url));
-  // packages/bridge/dist -> packages/web/dist (or packages/bridge/src -> packages/web/dist)
+  // 1. Standalone npm package layout: <pkg>/dist/server.js -> <pkg>/web-dist
+  const bundled = path.resolve(thisDir, '../web-dist');
+  if (fs.existsSync(path.join(bundled, 'index.html'))) {
+    return bundled;
+  }
+  // 2. Monorepo dev layout: packages/bridge/dist -> packages/web/dist
   return path.resolve(thisDir, '../../web/dist');
 }
 

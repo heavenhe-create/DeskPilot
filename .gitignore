@@ -1,8 +1,12 @@
 node_modules/
 dist/
 *.tsbuildinfo
+*.tgz
 .env
 .env.local
 .DS_Store
 Thumbs.db
 coverage/
+packages/bridge/web-dist/
+packages/bridge/README.md
+packages/bridge/LICENSE

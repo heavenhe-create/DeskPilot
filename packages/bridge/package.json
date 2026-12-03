@@ -1,27 +1,60 @@
 {
-  "name": "@deskpilot/bridge",
+  "name": "deskpilot-cli",
   "version": "0.1.0",
-  "description": "DeskPilot local bridge daemon for Codex, Claude Code, and Gemini CLI",
+  "description": "Lightweight local bridge & mobile PWA to monitor, control, and approve desktop & SSH AI coding agents (Antigravity, Codex, Claude Code) from your phone",
+  "license": "MIT",
   "type": "module",
+  "keywords": [
+    "deskpilot",
+    "ai-agent",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "mobile",
+    "pwa",
+    "ssh",
+    "cli",
+    "cloudflare-tunnel",
+    "voice"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/junnova/DeskPilot.git",
+    "directory": "packages/bridge"
+  },
+  "homepage": "https://github.com/junnova/DeskPilot#readme",
+  "bugs": {
+    "url": "https://github.com/junnova/DeskPilot/issues"
+  },
+  "engines": {
+    "node": ">=20.10.0"
+  },
   "bin": {
     "deskpilot": "./dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "web-dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/prepare-package.mjs",
+    "prepack": "node scripts/prepare-package.mjs",
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@deskpilot/protocol": "workspace:*",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0",
     "ws": "^8.18.1"
   },
   "devDependencies": {
+    "@deskpilot/protocol": "workspace:*",
     "@types/node": "^22.14.0",
     "@types/qrcode": "^1.5.5",
     "@types/qrcode-terminal": "^0.12.2",

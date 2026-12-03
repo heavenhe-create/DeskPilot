@@ -1,15 +1,19 @@
-import {
-  PROTOCOL_VERSION,
-  makeSessionKey,
-  type ChatMessage,
-  type ClientMessage,
-  type InteractionRequest,
-  type ProviderId,
-  type ProviderStatus,
-  type ServerMessage,
-  type SessionSummary,
+import type {
+  ChatMessage,
+  ClientMessage,
+  InteractionRequest,
+  ProviderId,
+  ProviderStatus,
+  ServerMessage,
+  SessionSummary,
 } from '@deskpilot/protocol';
 import type { AdapterEvents, AgentAdapter } from './adapters/types.js';
+
+const PROTOCOL_VERSION = 1 as const;
+
+function makeSessionKey(provider: ProviderId, sessionId: string): string {
+  return `${provider}:${sessionId}`;
+}
 
 export interface ClientSink {
   id: string;

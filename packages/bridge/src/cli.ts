@@ -11,6 +11,7 @@ import { loadOrCreateConfig, resolveNetworkTarget } from './config.js';
 import { SessionHub } from './hub.js';
 import { startBridgeServer } from './server.js';
 import { startTunnel, type TunnelHandle, type TunnelProvider } from './tunnel.js';
+import { runSetupTunnelCommand } from './tunnelSetup.js';
 
 interface CliArgs {
   port?: number;
@@ -103,6 +104,7 @@ DeskPilot — 轻量本地 AI Agent 桥接服务 (Antigravity / Codex / Claude C
 
 用法:
   deskpilot [start] [选项]
+  deskpilot setup-tunnel [子域名] [--name <隧道名>]   # 一键配置 Cloudflare 固定域名隧道（支持多台电脑各自绑定子域名）
 
 选项:
   --port <端口>            监听端口（默认 3890）
@@ -122,7 +124,13 @@ DeskPilot — 轻量本地 AI Agent 桥接服务 (Antigravity / Codex / Claude C
 }
 
 async function main(): Promise<void> {
-  const cli = parseArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === 'setup-tunnel') {
+    await runSetupTunnelCommand(rawArgv.slice(1));
+    process.exit(0);
+  }
+
+  const cli = parseArgs(rawArgv);
   if (cli.help) {
     printHelp();
     process.exit(0);

@@ -20,17 +20,30 @@
 
 ### 1. 环境要求
 - Node.js `>= 20.10`
-- pnpm `>= 9`
-- 本机至少已安装并登录以下任意一种 CLI：`codex` / `claude` / `gemini`
+- 本机至少已安装并登录以下任意一种 CLI：`agy`（Antigravity）/ `codex` / `claude`
 
-### 2. 安装依赖并构建
+### 2. 安装方式
 
+#### 方式 A：通过 npm 全局安装（推荐）
 ```bash
-pnpm install
-pnpm build
+npm install -g deskpilot-cli
+deskpilot --tunnel
+```
+或免安装直接体验：
+```bash
+npx deskpilot-cli --tunnel
 ```
 
-### 3. 启动 DeskPilot Bridge
+#### 方式 B：从源码构建
+```bash
+git clone https://github.com/junnova/DeskPilot.git
+cd DeskPilot
+pnpm install
+pnpm build
+pnpm start -- --tunnel
+```
+
+### 3. 常用启动命令
 
 ```bash
 # 局域网启动（手机和电脑在同一 Wi-Fi，端口 3890）
@@ -38,7 +51,14 @@ deskpilot
 
 # 出门 5G 远程控制（推荐！自动拉起免费公网 HTTPS 加密隧道，手机零安装扫码即用）
 deskpilot --tunnel
-# 也可显式指定隧道：deskpilot --tunnel cloudflare / pinggy / ngrok
+# 也可显式指定隧道：deskpilot --tunnel named / pinggy / cloudflare / ngrok
+
+# 一键绑定自己的 Cloudflare 固定域名（永久免费，多台电脑可各自绑定不同子域名）
+deskpilot setup-tunnel
+# 非交互快捷方式：deskpilot setup-tunnel home.example.com
+
+# 额外挂载 SSH 远端主机（Antigravity & Codex 共用；默认已自动发现 Codex 配好的 SSH）
+deskpilot --tunnel --ssh-hosts dev-server,gpu-box
 
 # 使用 Tailscale 私有网络跨网远程控制
 deskpilot --tailscale
@@ -49,14 +69,22 @@ deskpilot --demo
 
 启动后，用手机扫描终端打印的二维码即可进入 DeskPilot 移动控制端。
 
-## 出门 5G 远程访问
+## 出门 5G 远程访问与多电脑配置
 
-- **方案一：公网加密隧道（手机零安装，最简单）**
+- **方案一：自有域名 Cloudflare 永久隧道（最稳定，零确认页，支持多台电脑）**
+  1. 在电脑安装 `cloudflared`（Windows：`winget install --id Cloudflare.cloudflared`，macOS：`brew install cloudflared`）。
+  2. 运行一键配置向导：
+     ```bash
+     deskpilot setup-tunnel
+     ```
+  3. 有多台电脑时，**同一主域名下可免费创建任意多个二级子域名**，每台电脑各自执行一次即可（例如公司电脑绑定 `work.example.com`，家里电脑绑定 `home.example.com`）。手机端扫码后可在设置页一键切换多台主机。
+  4. 日常直接运行 `deskpilot --tunnel` 即可自动使用已绑定的永久 HTTPS 域名。
+- **方案二：零配置公网免费隧道（开箱即用）**
   ```bash
   deskpilot --tunnel
   ```
-  优先使用不限时免费的 **Cloudflare Quick Tunnel**（`https://*.trycloudflare.com`），若不可用会自动回退到基于系统内置 `ssh` 的 **Pinggy**；因为是 `https://` 加密地址，手机浏览器还会自动解锁网页语音麦克风权限。
-- **方案二：Tailscale 私有内网（固定地址，点对点加密）**
+  未绑定自有域名时自动优先使用基于系统内置 `ssh` 的 **Pinggy** 或 **Cloudflare Quick Tunnel**（`https://*.trycloudflare.com`），手机无需装任何 App，扫码即用并自动解锁网页麦克风语音权限。
+- **方案三：Tailscale 私有内网（固定地址，点对点加密）**
   1. 在电脑和手机上安装并登录同一个 [Tailscale](https://tailscale.com/) 账号。
   2. 电脑上运行 `deskpilot --tailscale`，手机扫码一次即可长期复用。
 
@@ -66,7 +94,7 @@ deskpilot --demo
 deskpilot/
 ├── packages/
 │   ├── protocol/   # @deskpilot/protocol — 统一 WebSocket JSON 协议 (v1) 与领域类型
-│   ├── bridge/     # @deskpilot/bridge   — 本地守护服务、QR 命令行、Voice 路由与三大 Agent Adapter
+│   ├── bridge/     # deskpilot-cli       — 本地守护服务、CLI（含 setup-tunnel）、Voice 路由与 Agent Adapters
 │   └── web/        # @deskpilot/web      — 内嵌移动端优先 PWA（React + Vite + TypeScript）
 ```
 

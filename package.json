@@ -2,18 +2,20 @@
   "name": "deskpilot-workspace",
   "private": true,
   "version": "0.1.0",
-  "description": "DeskPilot — Lightweight local bridge & mobile PWA to remotely monitor and control Codex, Claude Code, and Gemini CLI",
+  "description": "DeskPilot — Lightweight local bridge & mobile PWA to remotely monitor and control Antigravity, Codex, and Claude Code",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=20.10.0"
   },
   "scripts": {
-    "build": "pnpm --filter @deskpilot/protocol build && pnpm --filter @deskpilot/web build && pnpm --filter @deskpilot/bridge build",
-    "dev:bridge": "pnpm --filter @deskpilot/bridge dev",
+    "build": "pnpm --filter @deskpilot/protocol build && pnpm --filter @deskpilot/web build && pnpm --filter deskpilot-cli build",
+    "dev:bridge": "pnpm --filter deskpilot-cli dev",
     "dev:web": "pnpm --filter @deskpilot/web dev",
-    "start": "pnpm --filter @deskpilot/bridge start --",
-    "test": "pnpm --filter @deskpilot/bridge test",
-    "typecheck": "pnpm -r typecheck"
+    "start": "pnpm --filter deskpilot-cli start --",
+    "test": "pnpm --filter deskpilot-cli test",
+    "typecheck": "pnpm -r typecheck",
+    "pack:cli": "pnpm build && pnpm --filter deskpilot-cli exec npm pack"
   },
   "devDependencies": {
     "typescript": "^5.8.2"
