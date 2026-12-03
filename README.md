@@ -2,6 +2,23 @@
 
 **DeskPilot** 是一个轻量级本地 Bridge 服务 + 内嵌移动端优先 PWA 控制端，让你在离开电脑时，直接用手机通过 **文字或语音** 实时查看、控制并审批运行在电脑及远端 SSH 主机上的 **Antigravity**、**Codex** 与 **Claude Code** 任务。
 
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/junnova/DeskPilot/main/docs/screenshots/session-list.png" alt="DeskPilot 会话列表" width="320" />
+      <br />
+      <sub>多 Agent &amp; SSH 聚合列表（模型、推理等级、实时处理状态）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/junnova/DeskPilot/main/docs/screenshots/chat-view.png" alt="DeskPilot 对话与审批" width="320" />
+      <br />
+      <sub>移动端实时流式对话、命令审批卡片与语音输入</sub>
+    </td>
+  </tr>
+</table>
+
 ## 核心特性
 
 - **一码直连，零装包体验**：电脑启动 `deskpilot` 后终端直接打印二维码；手机相机扫码打开即用（支持添加到主屏幕作为 PWA），首次配对后自动持久化令牌，下次打开秒连。
