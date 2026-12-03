@@ -30,7 +30,7 @@
     "node": ">=20.10.0"
   },
   "bin": {
-    "deskpilot": "./dist/cli.js"
+    "deskpilot": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
