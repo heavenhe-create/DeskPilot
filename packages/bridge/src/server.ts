@@ -1,0 +1,287 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
+import { WebSocketServer, WebSocket } from 'ws';
+import type { ClientMessage, ServerMessage, VoiceRouteRequest } from '@deskpilot/protocol';
+import type { DeskPilotConfig, NetworkTarget } from './config.js';
+import type { SessionHub, ClientSink } from './hub.js';
+import { getCloudAsrStatus, routeVoiceTranscript, transcribeAudioBuffer } from './voice.js';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+export interface BridgeServerOptions {
+  config: DeskPilotConfig;
+  network: NetworkTarget;
+  hub: SessionHub;
+  webDistDir?: string;
+  publicBaseUrl?: string;
+  networkLabel?: string;
+}
+
+export interface BridgeServerHandle {
+  httpServer: http.Server;
+  wss: WebSocketServer;
+  pairUrl: string;
+  wsUrl: string;
+  setPublicBaseUrl(url: string, label?: string): void;
+  close(): Promise<void>;
+}
+
+function resolveDefaultWebDistDir(): string {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  // packages/bridge/dist -> packages/web/dist (or packages/bridge/src -> packages/web/dist)
+  return path.resolve(thisDir, '../../web/dist');
+}
+
+export async function startBridgeServer(options: BridgeServerOptions): Promise<BridgeServerHandle> {
+  const { config, network, hub } = options;
+  const webDistDir = options.webDistDir || resolveDefaultWebDistDir();
+
+  let currentBaseUrl = (options.publicBaseUrl || `http://${network.ip}:${config.port}`).replace(
+    /\/+$/,
+    '',
+  );
+  let currentNetworkLabel = options.networkLabel || network.mode;
+
+  const getPairUrl = () => `${currentBaseUrl}/?token=${encodeURIComponent(config.token)}`;
+  const getWsUrl = () =>
+    `${currentBaseUrl.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')}/ws`;
+
+  const checkBearerToken = (req: http.IncomingMessage): boolean => {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const urlObj = new URL(req.url || '/', 'http://localhost');
+    const queryToken = urlObj.searchParams.get('token') || '';
+    const candidate = bearer || queryToken;
+    return candidate.length > 0 && candidate === config.token;
+  };
+
+  const httpServer = http.createServer(async (req, res) => {
+    // Allow local/LAN dev frontend to talk to bridge cleanly
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = urlObj.pathname;
+
+    try {
+      if (pathname === '/api/health' && req.method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          hostName: config.hostName,
+          defaultCwd: config.defaultCwd,
+          networkMode: network.mode,
+          providers: hub.getProviderStatuses(),
+          cloudAsr: getCloudAsrStatus(),
+        });
+        return;
+      }
+
+      if (pathname === '/api/pair-info' && req.method === 'GET') {
+        if (!checkBearerToken(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const pairUrl = getPairUrl();
+        const wsUrl = getWsUrl();
+        const qrSvg = await QRCode.toString(pairUrl, { type: 'svg', margin: 1 });
+        sendJson(res, 200, {
+          hostName: config.hostName,
+          pairUrl,
+          wsUrl,
+          ip: network.ip,
+          port: config.port,
+          networkMode: currentNetworkLabel,
+          allLanIps: network.allLanIps,
+          tailscaleIp: network.tailscaleIp,
+          qrSvg,
+        });
+        return;
+      }
+
+      if (pathname === '/api/voice/route' && req.method === 'POST') {
+        if (!checkBearerToken(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const body = await readJsonBody<VoiceRouteRequest>(req);
+        const result = routeVoiceTranscript(body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (pathname === '/api/voice/transcribe' && req.method === 'POST') {
+        if (!checkBearerToken(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const mimeType = (req.headers['content-type'] || 'audio/webm').split(';')[0].trim();
+        const lang = urlObj.searchParams.get('lang') || 'zh';
+        const buffer = await readRawBody(req, 15 * 1024 * 1024);
+        const result = await transcribeAudioBuffer(buffer, mimeType, lang);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // Serve embedded mobile-first PWA static files
+      serveStaticPwa(webDistDir, pathname, res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { error: message });
+    }
+  });
+
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+
+  wss.on('connection', (ws: WebSocket) => {
+    const clientId = crypto.randomUUID();
+    const sink: ClientSink = {
+      id: clientId,
+      authenticated: false,
+      subscriptions: new Set(),
+      send(message: ServerMessage) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(message));
+        }
+      },
+      close(code?: number, reason?: string) {
+        try {
+          ws.close(code, reason);
+        } catch {
+          // ignore
+        }
+      },
+    };
+
+    hub.registerClient(sink);
+
+    ws.on('message', (data) => {
+      let parsed: ClientMessage;
+      try {
+        parsed = JSON.parse(data.toString('utf8')) as ClientMessage;
+      } catch {
+        sink.send({
+          type: 'error',
+          code: 'invalid_json',
+          message: 'Malformed JSON payload.',
+        });
+        return;
+      }
+      void hub.handleClientMessage(sink, parsed);
+    });
+
+    ws.on('close', () => {
+      hub.unregisterClient(clientId);
+    });
+
+    ws.on('error', () => {
+      hub.unregisterClient(clientId);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once('error', reject);
+    httpServer.listen(config.port, '0.0.0.0', () => {
+      httpServer.off('error', reject);
+      resolve();
+    });
+  });
+
+  return {
+    httpServer,
+    wss,
+    get pairUrl() {
+      return getPairUrl();
+    },
+    get wsUrl() {
+      return getWsUrl();
+    },
+    setPublicBaseUrl(url: string, label?: string) {
+      currentBaseUrl = url.replace(/\/+$/, '');
+      if (label) currentNetworkLabel = label;
+    },
+    async close() {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    },
+  };
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+async function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error('Request payload too large');
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+  const raw = await readRawBody(req, 1024 * 1024);
+  return JSON.parse(raw.toString('utf8') || '{}') as T;
+}
+
+function serveStaticPwa(webDistDir: string, pathname: string, res: http.ServerResponse): void {
+  if (!fs.existsSync(webDistDir)) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(
+      `<!doctype html><html><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#e2e8f0">
+        <h2>DeskPilot Bridge is running</h2>
+        <p>Web PWA build not found at <code>${webDistDir}</code>. Run <code>pnpm build</code> first.</p>
+      </body></html>`,
+    );
+    return;
+  }
+
+  const safePath = path.normalize(pathname === '/' ? '/index.html' : pathname).replace(/^(\.\.[/\\])+/, '');
+  let filePath = path.join(webDistDir, safePath);
+
+  if (!filePath.startsWith(webDistDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    filePath = path.join(webDistDir, 'index.html');
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const content = fs.readFileSync(filePath);
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': content.length,
+    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+  });
+  res.end(content);
+}

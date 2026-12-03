@@ -1,0 +1,236 @@
+#!/usr/bin/env node
+import qrcodeTerminal from 'qrcode-terminal';
+import type { ProviderId } from '@deskpilot/protocol';
+import { AntigravityAdapter } from './adapters/antigravity.js';
+import { ClaudeAdapter } from './adapters/claude.js';
+import { CodexAdapter } from './adapters/codex.js';
+import { DemoAdapter } from './adapters/demo.js';
+import { GeminiAdapter } from './adapters/gemini.js';
+import type { AgentAdapter } from './adapters/types.js';
+import { loadOrCreateConfig, resolveNetworkTarget } from './config.js';
+import { SessionHub } from './hub.js';
+import { startBridgeServer } from './server.js';
+import { startTunnel, type TunnelHandle, type TunnelProvider } from './tunnel.js';
+
+interface CliArgs {
+  port?: number;
+  host?: string;
+  token?: string;
+  resetToken: boolean;
+  tailscale: boolean;
+  tunnel?: TunnelProvider;
+  demo: boolean;
+  cwd?: string;
+  sshHosts: string[];
+  providers?: ProviderId[];
+  help: boolean;
+}
+
+function parseArgs(argv: string[]): CliArgs {
+  const args: CliArgs = {
+    resetToken: false,
+    tailscale: false,
+    demo: false,
+    sshHosts: [],
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === 'start') continue;
+    if (arg === '-h' || arg === '--help') {
+      args.help = true;
+    } else if (arg === '--port' && argv[i + 1]) {
+      args.port = Number(argv[++i]);
+    } else if (arg === '--host' && argv[i + 1]) {
+      args.host = argv[++i];
+    } else if (arg === '--token' && argv[i + 1]) {
+      args.token = argv[++i];
+    } else if (arg === '--reset-token') {
+      args.resetToken = true;
+    } else if (arg === '--tailscale') {
+      args.tailscale = true;
+    } else if (arg === '--tunnel' || arg === '--expose') {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        const lower = next.toLowerCase();
+        if (
+          lower === 'auto' ||
+          lower === 'named' ||
+          lower === 'cloudflare' ||
+          lower === 'pinggy' ||
+          lower === 'ngrok'
+        ) {
+          args.tunnel = lower;
+          i++;
+        } else {
+          throw new Error(
+            `不支持的隧道类型 "${next}"，可选值：auto、named、cloudflare、pinggy、ngrok`,
+          );
+        }
+      } else {
+        args.tunnel = 'auto';
+      }
+    } else if (arg === '--demo') {
+      args.demo = true;
+    } else if (arg === '--cwd' && argv[i + 1]) {
+      args.cwd = argv[++i];
+    } else if (arg === '--ssh-hosts' && argv[i + 1]) {
+      args.sshHosts = argv[++i]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (arg === '--providers' && argv[i + 1]) {
+      args.providers = argv[++i]
+        .split(',')
+        .map((s) => s.trim().toLowerCase() as ProviderId)
+        .filter(
+          (s) =>
+            s === 'antigravity' ||
+            s === 'codex' ||
+            s === 'claude' ||
+            s === 'gemini' ||
+            s === 'demo',
+        );
+    }
+  }
+  return args;
+}
+
+function printHelp(): void {
+  console.log(`
+DeskPilot — 轻量本地 AI Agent 桥接服务 (Antigravity / Codex / Claude Code)
+
+用法:
+  deskpilot [start] [选项]
+
+选项:
+  --port <端口>            监听端口（默认 3890）
+  --host <IP>              指定对外展示的 IP 地址
+  --tunnel [模式]          开启公网 HTTPS 加密隧道，手机 5G 免装 App 直接扫码即用
+                           可选模式：auto（默认，优先 pinggy 并自检可达性，失败回退 cloudflare/ngrok）、
+                           pinggy、cloudflare、ngrok（同 --expose）
+  --tailscale              优先使用 Tailscale 私有网络 IP（需手机和电脑登录同一 Tailscale）
+  --token <自定义Token>    指定固定访问令牌（默认自动生成并持久化在 ~/.deskpilot/config.json）
+  --reset-token            重新生成新的访问令牌（旧令牌立即失效）
+  --cwd <目录>             新建会话的默认工作目录（默认为当前终端所在目录）
+  --ssh-hosts <主机列表>   额外挂载的 SSH 远端主机（Codex & Antigravity 共用；默认自动发现已配 SSH）
+  --providers <列表>       指定启用的适配器，逗号分隔（如 antigravity,codex,claude）
+  --demo                   额外开启 Demo Sandbox 演示适配器（用于离线测试审批与流式输出）
+  -h, --help               显示帮助信息
+`);
+}
+
+async function main(): Promise<void> {
+  const cli = parseArgs(process.argv.slice(2));
+  if (cli.help) {
+    printHelp();
+    process.exit(0);
+  }
+
+  if (cli.tunnel && cli.tailscale) {
+    console.error('[deskpilot] --tunnel 不能与 --tailscale 同时使用，请二选一。');
+    process.exit(1);
+  }
+
+  const config = loadOrCreateConfig({
+    port: cli.port,
+    token: cli.token,
+    resetToken: cli.resetToken,
+    defaultCwd: cli.cwd,
+  });
+
+  const network = resolveNetworkTarget({
+    host: cli.host,
+    tailscale: cli.tailscale,
+  });
+
+  const enabled = new Set<ProviderId>(
+    cli.providers || ['antigravity', 'codex', 'claude'],
+  );
+  if (cli.demo) enabled.add('demo');
+
+  const adapters: AgentAdapter[] = [];
+  if (enabled.has('antigravity'))
+    adapters.push(new AntigravityAdapter({ extraSshHosts: cli.sshHosts }));
+  if (enabled.has('codex')) adapters.push(new CodexAdapter({ extraSshHosts: cli.sshHosts }));
+  if (enabled.has('claude')) adapters.push(new ClaudeAdapter());
+  if (enabled.has('gemini')) adapters.push(new GeminiAdapter());
+  if (enabled.has('demo')) adapters.push(new DemoAdapter());
+
+  const hub = new SessionHub({
+    token: config.token,
+    hostName: config.hostName,
+    defaultCwd: config.defaultCwd,
+    adapters,
+  });
+
+  console.log('\n🚀 正在启动 DeskPilot Bridge...\n');
+  await hub.start();
+
+  const server = await startBridgeServer({
+    config,
+    network,
+    hub,
+  });
+
+  let tunnel: TunnelHandle | null = null;
+  if (cli.tunnel) {
+    console.log(`🌐 正在建立公网 HTTPS 加密隧道 (${cli.tunnel})...`);
+    tunnel = await startTunnel(cli.tunnel, config.port);
+    server.setPublicBaseUrl(tunnel.publicUrl, `tunnel:${tunnel.provider}`);
+  }
+
+  const modeDisplay = tunnel
+    ? tunnel.provider === 'named'
+      ? 'CLOUDFLARE 固定域名（永久地址 · 零确认页 · 手机 5G 直连）'
+      : `TUNNEL (${tunnel.provider.toUpperCase()} · HTTPS 加密，手机 5G 免装 App 直连)`
+    : network.mode.toUpperCase();
+
+  console.log('==============================================================');
+  console.log(`  DeskPilot Bridge 已就绪  (${config.hostName})`);
+  console.log('==============================================================');
+  console.log(`  网络模式 : ${modeDisplay}`);
+  console.log(`  扫码直达 : ${server.pairUrl}`);
+  console.log(`  本机打开 : http://127.0.0.1:${config.port}/?token=${encodeURIComponent(config.token)}`);
+  console.log(`  WS 地址  : ${server.wsUrl}`);
+  console.log(`  访问令牌 : ${config.token}`);
+  if (!tunnel && network.tailscaleIp && network.mode !== 'tailscale') {
+    console.log(`  Tailscale: 检测到 ${network.tailscaleIp}（可加 --tailscale 跨网访问）`);
+  }
+  if (!tunnel) {
+    console.log('  远程提示 : 外出用 5G 免装 App 直连，请运行 deskpilot --tunnel');
+  }
+  console.log('--------------------------------------------------------------');
+  console.log('  已检测的本机 Agent 适配器:');
+  for (const p of hub.getProviderStatuses()) {
+    const icon = p.available ? (p.connected ? '✅' : '🟡') : '⚪';
+    const detail = p.available
+      ? `${p.version || '已安装'}${p.reason ? ` (${p.reason})` : ''}`
+      : p.reason || '未安装';
+    console.log(`   ${icon} ${p.displayName.padEnd(13)} ${detail}`);
+  }
+  console.log('--------------------------------------------------------------');
+  console.log('  📱 用手机相机扫描下方二维码，即可一键连接并操控本机 Agent：');
+  console.log('  🔒 请勿将二维码或令牌分享给他人（令牌具有本机执行权限）\n');
+
+  qrcodeTerminal.generate(server.pairUrl, { small: true });
+
+  console.log('\n  保持此窗口运行。按 Ctrl+C 停止服务。\n');
+
+  const shutdown = async () => {
+    console.log('\n正在关闭 DeskPilot Bridge...');
+    if (tunnel) await tunnel.close();
+    await server.close();
+    await hub.stop();
+    process.exit(0);
+  };
+
+  process.once('SIGINT', () => void shutdown());
+  process.once('SIGTERM', () => void shutdown());
+}
+
+main().catch((err) => {
+  console.error('[deskpilot] 启动失败:', err);
+  process.exit(1);
+});

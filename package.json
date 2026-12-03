@@ -1,0 +1,21 @@
+{
+  "name": "deskpilot-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "description": "DeskPilot — Lightweight local bridge & mobile PWA to remotely monitor and control Codex, Claude Code, and Gemini CLI",
+  "type": "module",
+  "engines": {
+    "node": ">=20.10.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @deskpilot/protocol build && pnpm --filter @deskpilot/web build && pnpm --filter @deskpilot/bridge build",
+    "dev:bridge": "pnpm --filter @deskpilot/bridge dev",
+    "dev:web": "pnpm --filter @deskpilot/web dev",
+    "start": "pnpm --filter @deskpilot/bridge start --",
+    "test": "pnpm --filter @deskpilot/bridge test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

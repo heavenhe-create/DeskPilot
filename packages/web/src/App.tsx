@@ -1,0 +1,650 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bell, Terminal, X } from 'lucide-react';
+import {
+  makeSessionKey,
+  type ChatMessage,
+  type InteractionReply,
+  type InteractionRequest,
+  type ProviderId,
+  type ProviderStatus,
+  type ServerMessage,
+  type SessionSummary,
+} from '@deskpilot/protocol';
+import { ChatView } from './components/ChatView';
+import { PairingScreen } from './components/PairingScreen';
+import { SessionList } from './components/SessionList';
+import { SettingsModal } from './components/SettingsModal';
+import { fireBrowserNotification } from './lib/notifications';
+import {
+  loadPreferences,
+  savePreferences,
+  type UserPreferences,
+} from './lib/preferences';
+import { routeVoiceCommand } from './lib/voice';
+import {
+  DeskPilotWsClient,
+  getActiveHostId,
+  loadSavedHosts,
+  normalizeBaseUrl,
+  removeHostProfile,
+  saveHostProfile,
+  type ConnectionPhase,
+  type SavedHost,
+} from './lib/wsClient';
+
+interface ToastBanner {
+  id: string;
+  title: string;
+  body: string;
+  provider?: ProviderId;
+  sessionId?: string;
+  kind?: 'info' | 'warning' | 'error';
+}
+
+export const App: React.FC = () => {
+  const [savedHosts, setSavedHosts] = useState<SavedHost[]>(() => loadSavedHosts());
+  const [activeHost, setActiveHost] = useState<SavedHost | null>(() => {
+    // 1. Check URL query ?token=... (QR code one-scan auto-pairing)
+    const params = new URLSearchParams(window.location.search);
+    const qrToken = params.get('token')?.trim();
+    if (qrToken) {
+      const qrBaseUrl = normalizeBaseUrl(params.get('url') || window.location.origin);
+      const profile: SavedHost = {
+        id: `host-${Date.now()}`,
+        name: params.get('name')?.trim() || window.location.hostname || 'DeskPilot Host',
+        baseUrl: qrBaseUrl,
+        token: qrToken,
+        lastConnectedAt: Date.now(),
+      };
+      const updated = saveHostProfile(profile);
+      setSavedHosts(updated);
+      // Clean sensitive token out of browser address bar
+      params.delete('token');
+      const nextUrl =
+        window.location.pathname + (params.toString() ? `?${params.toString()}` : '');
+      window.history.replaceState({}, '', nextUrl);
+      return profile;
+    }
+
+    // 2. Restore previously saved host
+    const hosts = loadSavedHosts();
+    const activeId = getActiveHostId();
+    return hosts.find((h) => h.id === activeId) || hosts[0] || null;
+  });
+
+  const [phase, setPhase] = useState<ConnectionPhase>('disconnected');
+  const [connError, setConnError] = useState<string | undefined>();
+  const [hostName, setHostName] = useState<string>('');
+  const [defaultCwd, setDefaultCwd] = useState<string>('');
+  const [providers, setProviders] = useState<ProviderStatus[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [activeSessionKey, setActiveSessionKey] = useState<string | null>(null);
+  const [messagesByKey, setMessagesByKey] = useState<Record<string, ChatMessage[]>>({});
+  const [interactionsByKey, setInteractionsByKey] = useState<
+    Record<string, InteractionRequest[]>
+  >({});
+  const [loadingHistoryKey, setLoadingHistoryKey] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cloudAsrProvider, setCloudAsrProvider] = useState<string>('none');
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [prefs, setPrefs] = useState<UserPreferences>(() => loadPreferences());
+  const [toast, setToast] = useState<ToastBanner | null>(null);
+
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+
+  // Apply Graphite Dark / Outdoor Light theme (auto-following OS when set to 'system')
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const apply = () => {
+      const resolved =
+        prefs.theme === 'system' ? (mq.matches ? 'light' : 'dark') : prefs.theme;
+      document.documentElement.dataset.theme = resolved;
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) {
+        meta.setAttribute('content', resolved === 'light' ? '#f4f5f7' : '#09090b');
+      }
+    };
+    apply();
+    mq.addEventListener?.('change', apply);
+    return () => mq.removeEventListener?.('change', apply);
+  }, [prefs.theme]);
+
+  const updatePrefs = useCallback((patch: Partial<UserPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      if (patch.sessionLimit && patch.sessionLimit !== prev.sessionLimit) {
+        clientRef.current?.send({ type: 'sessions.list', limit: patch.sessionLimit });
+      }
+      return next;
+    });
+  }, []);
+
+  const clientRef = useRef<DeskPilotWsClient | null>(null);
+  const activeKeyRef = useRef<string | null>(null);
+  activeKeyRef.current = activeSessionKey;
+  const messageHandlerRef = useRef<(msg: ServerMessage) => void>(() => {});
+
+  const showToast = useCallback((banner: Omit<ToastBanner, 'id'>) => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setToast({ id, ...banner });
+    window.setTimeout(() => {
+      setToast((cur) => (cur?.id === id ? null : cur));
+    }, 5500);
+  }, []);
+
+  const unsubscribeKey = useCallback((key: string | null) => {
+    if (!key) return;
+    const sep = key.indexOf(':');
+    if (sep <= 0) return;
+    const provider = key.slice(0, sep) as ProviderId;
+    const sessionId = key.slice(sep + 1);
+    clientRef.current?.send({
+      type: 'session.unsubscribe',
+      provider,
+      sessionId,
+    });
+  }, []);
+
+  const selectSession = useCallback(
+    (session: SessionSummary) => {
+      const key = makeSessionKey(session.provider, session.id);
+      if (activeKeyRef.current && activeKeyRef.current !== key) {
+        unsubscribeKey(activeKeyRef.current);
+      }
+      setActiveSessionKey(key);
+      setLoadingHistoryKey(key);
+      clientRef.current?.send({
+        type: 'session.subscribe',
+        provider: session.provider,
+        sessionId: session.id,
+      });
+    },
+    [unsubscribeKey],
+  );
+
+  const handleServerMessage = useCallback(
+    (msg: ServerMessage) => {
+      switch (msg.type) {
+        case 'welcome': {
+          setHostName(msg.hostName);
+          setDefaultCwd(msg.defaultCwd);
+          setProviders(msg.providers);
+          setConnError(undefined);
+          if (activeHost) {
+            const refreshed = saveHostProfile({
+              ...activeHost,
+              name: msg.hostName || activeHost.name,
+              lastConnectedAt: Date.now(),
+            });
+            setSavedHosts(refreshed);
+          }
+          clientRef.current?.send({
+            type: 'sessions.list',
+            limit: prefsRef.current.sessionLimit,
+          });
+          // Re-subscribe active session on reconnect so no updates are missed
+          if (activeKeyRef.current) {
+            const sep = activeKeyRef.current.indexOf(':');
+            if (sep > 0) {
+              const provider = activeKeyRef.current.slice(0, sep) as ProviderId;
+              const sessionId = activeKeyRef.current.slice(sep + 1);
+              clientRef.current?.send({
+                type: 'session.subscribe',
+                provider,
+                sessionId,
+              });
+            }
+          }
+          break;
+        }
+        case 'providers.updated': {
+          setProviders(msg.providers);
+          break;
+        }
+        case 'sessions.list.result': {
+          setSessions(msg.sessions);
+          break;
+        }
+        case 'session.updated': {
+          setSessions((prev) => {
+            const key = makeSessionKey(msg.session.provider, msg.session.id);
+            const idx = prev.findIndex((s) => makeSessionKey(s.provider, s.id) === key);
+            const next = idx >= 0 ? [...prev] : [msg.session, ...prev];
+            if (idx >= 0) next[idx] = msg.session;
+            return next.sort((a, b) => b.updatedAt - a.updatedAt);
+          });
+          break;
+        }
+        case 'session.created': {
+          setSessions((prev) => [
+            msg.session,
+            ...prev.filter(
+              (s) =>
+                makeSessionKey(s.provider, s.id) !==
+                makeSessionKey(msg.session.provider, msg.session.id),
+            ),
+          ]);
+          selectSession(msg.session);
+          break;
+        }
+        case 'session.history': {
+          const key = makeSessionKey(msg.provider, msg.sessionId);
+          setLoadingHistoryKey((cur) => (cur === key ? null : cur));
+          setMessagesByKey((prev) => ({ ...prev, [key]: msg.messages }));
+          setInteractionsByKey((prev) => ({ ...prev, [key]: msg.pendingInteractions }));
+          setSessions((prev) => {
+            const idx = prev.findIndex((s) => makeSessionKey(s.provider, s.id) === key);
+            if (idx < 0) return [msg.session, ...prev];
+            const copy = [...prev];
+            copy[idx] = msg.session;
+            return copy;
+          });
+          break;
+        }
+        case 'message.upsert': {
+          const key = makeSessionKey(msg.provider, msg.sessionId);
+          setMessagesByKey((prev) => {
+            const list = prev[key] || [];
+            const idx = list.findIndex((m) => m.id === msg.message.id);
+            if (idx >= 0) {
+              const next = [...list];
+              next[idx] = msg.message;
+              return { ...prev, [key]: next };
+            }
+            return { ...prev, [key]: [...list, msg.message] };
+          });
+          break;
+        }
+        case 'message.delta': {
+          const key = makeSessionKey(msg.provider, msg.sessionId);
+          setMessagesByKey((prev) => {
+            const list = prev[key] || [];
+            const idx = list.findIndex((m) => m.id === msg.messageId);
+            if (idx >= 0) {
+              const existing = list[idx];
+              const next = [...list];
+              next[idx] = {
+                ...existing,
+                content: existing.content + msg.delta,
+                streaming: true,
+                tool:
+                  existing.tool && msg.role === 'tool'
+                    ? { ...existing.tool, output: (existing.tool.output || '') + msg.delta }
+                    : existing.tool,
+              };
+              return { ...prev, [key]: next };
+            }
+            const created: ChatMessage = {
+              id: msg.messageId,
+              sessionId: msg.sessionId,
+              role: msg.role,
+              content: msg.delta,
+              createdAt: Date.now(),
+              streaming: true,
+              turnId: msg.turnId,
+            };
+            return { ...prev, [key]: [...list, created] };
+          });
+          break;
+        }
+        case 'interaction.requested': {
+          const key = makeSessionKey(msg.interaction.provider, msg.interaction.sessionId);
+          setInteractionsByKey((prev) => {
+            const list = prev[key] || [];
+            if (list.some((i) => i.id === msg.interaction.id)) return prev;
+            return { ...prev, [key]: [...list, msg.interaction] };
+          });
+          break;
+        }
+        case 'interaction.resolved': {
+          const key = makeSessionKey(msg.provider, msg.sessionId);
+          setInteractionsByKey((prev) => ({
+            ...prev,
+            [key]: (prev[key] || []).filter((i) => i.id !== msg.interactionId),
+          }));
+          break;
+        }
+        case 'notification': {
+          const key = makeSessionKey(msg.provider, msg.sessionId);
+          const isBackground = activeKeyRef.current !== key || document.hidden;
+          if (isBackground || msg.kind === 'interaction_required') {
+            showToast({
+              title: msg.title,
+              body: msg.body,
+              provider: msg.provider,
+              sessionId: msg.sessionId,
+              kind: msg.kind === 'interaction_required' ? 'warning' : 'info',
+            });
+            fireBrowserNotification(msg.title, msg.body, () => {
+              const target = sessions.find(
+                (s) => s.provider === msg.provider && s.id === msg.sessionId,
+              );
+              if (target) selectSession(target);
+            });
+          }
+          break;
+        }
+        case 'error': {
+          showToast({
+            title: '操作提示',
+            body: msg.message,
+            kind: 'error',
+          });
+          break;
+        }
+      }
+    },
+    [activeHost, selectSession, sessions, showToast],
+  );
+
+  messageHandlerRef.current = handleServerMessage;
+
+  // Manage WebSocket connection lifecycle
+  useEffect(() => {
+    if (!activeHost) {
+      clientRef.current?.dispose();
+      clientRef.current = null;
+      setPhase('disconnected');
+      return;
+    }
+
+    const client = new DeskPilotWsClient(activeHost.baseUrl, activeHost.token, {
+      onPhaseChange: (nextPhase, err) => {
+        setPhase(nextPhase);
+        if (nextPhase !== 'connected') setLatencyMs(null);
+        if (err) setConnError(err);
+      },
+      onMessage: (msg) => messageHandlerRef.current(msg),
+      onLatency: (ms) => setLatencyMs(ms),
+    });
+    clientRef.current = client;
+    client.connect();
+
+    // Check health for cloud ASR capability
+    fetch(`${normalizeBaseUrl(activeHost.baseUrl)}/api/health`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { cloudAsr?: { provider?: string } } | null) => {
+        if (data?.cloudAsr?.provider) {
+          setCloudAsrProvider(data.cloudAsr.provider);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      client.dispose();
+    };
+  }, [activeHost?.id, activeHost?.baseUrl, activeHost?.token]);
+
+  const activeSession = useMemo(() => {
+    if (!activeSessionKey) return null;
+    return (
+      sessions.find((s) => makeSessionKey(s.provider, s.id) === activeSessionKey) || null
+    );
+  }, [sessions, activeSessionKey]);
+
+  const handleManualConnect = (baseUrl: string, token: string, name?: string) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const host: SavedHost = {
+      id: `host-${Date.now()}`,
+      name: name || new URL(normalized).hostname,
+      baseUrl: normalized,
+      token,
+      lastConnectedAt: Date.now(),
+    };
+    const next = saveHostProfile(host);
+    setSavedHosts(next);
+    setConnError(undefined);
+    setActiveSessionKey(null);
+    setActiveHost(host);
+  };
+
+  const handleDisconnect = () => {
+    clientRef.current?.dispose();
+    setSettingsOpen(false);
+    setActiveSessionKey(null);
+    setSessions([]);
+    setActiveHost(null);
+  };
+
+  const handleCreateSession = (
+    provider: ProviderId,
+    cwd: string,
+    prompt?: string,
+    remoteHost?: string,
+  ) => {
+    clientRef.current?.send({
+      type: 'session.create',
+      provider,
+      cwd,
+      remoteHost,
+      prompt,
+    });
+  };
+
+  const handleSendText = async (
+    text: string,
+    fromVoice: boolean,
+    enableCommandRouting: boolean,
+  ) => {
+    if (!activeSession || !activeHost) return;
+
+    if (fromVoice && enableCommandRouting) {
+      const routed = await routeVoiceCommand(activeHost.baseUrl, activeHost.token, {
+        transcript: text,
+        activeSessionId: activeSession.id,
+        activeProvider: activeSession.provider,
+        sessions: sessions.map((s) => ({ id: s.id, provider: s.provider, title: s.title })),
+      });
+
+      if (routed.action === 'cancel_turn') {
+        clientRef.current?.send({
+          type: 'turn.cancel',
+          provider: activeSession.provider,
+          sessionId: activeSession.id,
+        });
+        showToast({ title: '语音指令', body: '已发送停止当前任务指令', kind: 'info' });
+        return;
+      }
+
+      if (routed.action === 'refresh_sessions') {
+        clientRef.current?.send({
+          type: 'sessions.list',
+          limit: prefsRef.current.sessionLimit,
+        });
+        showToast({ title: '语音指令', body: '已刷新会话列表', kind: 'info' });
+        return;
+      }
+
+      if (routed.action === 'switch_session') {
+        const target = sessions.find(
+          (s) => s.provider === routed.provider && s.id === routed.sessionId,
+        );
+        if (target) {
+          selectSession(target);
+          showToast({
+            title: '语音切换会话',
+            body: `已切换到：${target.title}`,
+            kind: 'info',
+          });
+          return;
+        }
+      }
+
+      if (routed.action === 'new_session') {
+        const provider = routed.provider || activeSession.provider;
+        handleCreateSession(provider, defaultCwd || activeSession.cwd, routed.prompt);
+        showToast({
+          title: '语音新建会话',
+          body: `正在创建 ${provider} 会话`,
+          kind: 'info',
+        });
+        return;
+      }
+    }
+
+    clientRef.current?.send({
+      type: 'prompt.send',
+      provider: activeSession.provider,
+      sessionId: activeSession.id,
+      prompt: text,
+      cwd: activeSession.cwd,
+    });
+  };
+
+  const handleCancelTurn = () => {
+    if (!activeSession) return;
+    clientRef.current?.send({
+      type: 'turn.cancel',
+      provider: activeSession.provider,
+      sessionId: activeSession.id,
+    });
+  };
+
+  const handleReplyInteraction = (reply: InteractionReply) => {
+    clientRef.current?.send({
+      type: 'interaction.reply',
+      reply,
+    });
+  };
+
+  if (!activeHost || phase === 'unauthorized') {
+    return (
+      <PairingScreen
+        savedHosts={savedHosts}
+        initialUrl={activeHost?.baseUrl}
+        errorMessage={connError}
+        onConnect={handleManualConnect}
+        onSelectSaved={(host) => {
+          setConnError(undefined);
+          setActiveHost(host);
+        }}
+        onRemoveSaved={(id) => {
+          const next = removeHostProfile(id);
+          setSavedHosts(next);
+          if (activeHost?.id === id) setActiveHost(null);
+        }}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`app-shell ${activeSession ? 'in-chat' : 'in-list'}`}
+      data-font-scale={prefs.fontScale}
+    >
+      {toast && (
+        <div
+          className={`toast-banner toast-${toast.kind || 'info'}`}
+          onClick={() => {
+            if (toast.provider && toast.sessionId) {
+              const target = sessions.find(
+                (s) => s.provider === toast.provider && s.id === toast.sessionId,
+              );
+              if (target) selectSession(target);
+            }
+            setToast(null);
+          }}
+        >
+          <Bell size={16} />
+          <div className="toast-copy">
+            <strong>{toast.title}</strong>
+            <span>{toast.body}</span>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setToast(null);
+            }}
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
+      <SessionList
+        hostName={hostName || activeHost.name}
+        defaultCwd={defaultCwd}
+        phase={phase}
+        providers={providers}
+        sessions={sessions}
+        activeKey={activeSessionKey}
+        groupMode={prefs.groupMode}
+        onChangeGroupMode={(groupMode) => updatePrefs({ groupMode })}
+        onSelectSession={selectSession}
+        onRefresh={() =>
+          clientRef.current?.send({
+            type: 'sessions.list',
+            limit: prefsRef.current.sessionLimit,
+          })
+        }
+        onCreateSession={handleCreateSession}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {activeSession ? (
+        <ChatView
+          baseUrl={activeHost.baseUrl}
+          token={activeHost.token}
+          session={activeSession}
+          messages={messagesByKey[activeSessionKey!] || []}
+          pendingInteractions={interactionsByKey[activeSessionKey!] || []}
+          loadingHistory={loadingHistoryKey === activeSessionKey}
+          cloudAsrAvailable={cloudAsrProvider !== 'none'}
+          prefs={prefs}
+          onUpdatePrefs={updatePrefs}
+          onBack={() => {
+            unsubscribeKey(activeSessionKey);
+            setActiveSessionKey(null);
+          }}
+          onSendText={(t, fromVoice, cmdRoute) => void handleSendText(t, fromVoice, cmdRoute)}
+          onCancelTurn={handleCancelTurn}
+          onReplyInteraction={handleReplyInteraction}
+        />
+      ) : (
+        <main className="desktop-placeholder">
+          <div className="placeholder-inner">
+            <div className="brand-logo large">
+              <Terminal size={28} />
+            </div>
+            <h2>DeskPilot 已连接</h2>
+            <p>
+              在左侧选择任意一个 <strong>Antigravity</strong>、<strong>Codex</strong> 或{' '}
+              <strong>Claude Code</strong> 会话，即可通过文字或语音远程下达指令与审批命令。
+            </p>
+          </div>
+        </main>
+      )}
+
+      {settingsOpen && (
+        <SettingsModal
+          activeHost={activeHost}
+          hostName={hostName || activeHost.name}
+          savedHosts={savedHosts}
+          phase={phase}
+          latencyMs={latencyMs}
+          providers={providers}
+          cloudAsrProvider={cloudAsrProvider}
+          prefs={prefs}
+          onUpdatePrefs={updatePrefs}
+          onReconnect={() => {
+            setLatencyMs(null);
+            clientRef.current?.reconnectNow();
+          }}
+          onSwitchHost={(host) => {
+            setConnError(undefined);
+            setActiveSessionKey(null);
+            setSessions([]);
+            setActiveHost(host);
+          }}
+          onAddNewHost={handleDisconnect}
+          onClose={() => setSettingsOpen(false)}
+          onDisconnect={handleDisconnect}
+        />
+      )}
+    </div>
+  );
+};

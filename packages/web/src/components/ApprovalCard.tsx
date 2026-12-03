@@ -1,0 +1,144 @@
+import React, { useState } from 'react';
+import { Check, CheckCheck, FileEdit, HelpCircle, ShieldAlert, Terminal, X } from 'lucide-react';
+import type { ApprovalDecision, InteractionReply, InteractionRequest } from '@deskpilot/protocol';
+
+interface ApprovalCardProps {
+  interaction: InteractionRequest;
+  onReply: (reply: InteractionReply) => void;
+}
+
+export const ApprovalCard: React.FC<ApprovalCardProps> = ({ interaction, onReply }) => {
+  const [submitting, setSubmitting] = useState(false);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+
+  const sendDecision = (decision: ApprovalDecision) => {
+    if (submitting) return;
+    setSubmitting(true);
+    onReply({
+      interactionId: interaction.id,
+      sessionId: interaction.sessionId,
+      provider: interaction.provider,
+      decision,
+    });
+  };
+
+  const handleSubmitAnswers = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    const formatted: Record<string, string[]> = {};
+    for (const q of interaction.questions || []) {
+      const val = answers[q.id]?.trim();
+      formatted[q.id] = val ? [val] : [];
+    }
+    onReply({
+      interactionId: interaction.id,
+      sessionId: interaction.sessionId,
+      provider: interaction.provider,
+      answers: formatted,
+    });
+  };
+
+  if (interaction.kind === 'user_input' && interaction.questions?.length) {
+    return (
+      <form className="interaction-card question-card" onSubmit={handleSubmitAnswers}>
+        <div className="interaction-head">
+          <HelpCircle size={18} />
+          <div>
+            <strong>{interaction.title}</strong>
+            <span>Agent 需要你的输入才能继续</span>
+          </div>
+        </div>
+
+        <div className="question-list">
+          {interaction.questions.map((q) => (
+            <div key={q.id} className="question-block">
+              <div className="question-label">{q.question}</div>
+              {q.options && q.options.length > 0 && (
+                <div className="question-options">
+                  {q.options.map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      className={`option-chip ${answers[q.id] === opt.label ? 'selected' : ''}`}
+                      onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: opt.label }))}
+                    >
+                      <strong>{opt.label}</strong>
+                      {opt.description && <span>{opt.description}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(q.isOther || !q.options?.length) && (
+                <input
+                  type={q.isSecret ? 'password' : 'text'}
+                  value={answers[q.id] || ''}
+                  onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                  placeholder="输入你的回答..."
+                />
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="interaction-actions">
+          <button type="submit" className="btn-primary" disabled={submitting}>
+            提交回答
+          </button>
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <div className="interaction-card approval-card">
+      <div className="interaction-head">
+        {interaction.kind === 'file_approval' ? (
+          <FileEdit size={18} />
+        ) : (
+          <ShieldAlert size={18} />
+        )}
+        <div>
+          <strong>{interaction.title}</strong>
+          {interaction.description && <span>{interaction.description}</span>}
+        </div>
+      </div>
+
+      {interaction.command && (
+        <div className="approval-cmd">
+          <Terminal size={13} />
+          <code>{interaction.command}</code>
+        </div>
+      )}
+
+      {interaction.cwd && <div className="approval-cwd">目录：{interaction.cwd}</div>}
+
+      <div className="interaction-actions">
+        <button
+          type="button"
+          className="btn-approve"
+          disabled={submitting}
+          onClick={() => sendDecision('accept')}
+        >
+          <Check size={15} /> 允许一次
+        </button>
+        <button
+          type="button"
+          className="btn-approve-session"
+          disabled={submitting}
+          onClick={() => sendDecision('acceptForSession')}
+        >
+          <CheckCheck size={15} /> 本会话始终允许
+        </button>
+        <button
+          type="button"
+          className="btn-decline"
+          disabled={submitting}
+          onClick={() => sendDecision('decline')}
+        >
+          <X size={15} /> 拒绝
+        </button>
+      </div>
+    </div>
+  );
+};

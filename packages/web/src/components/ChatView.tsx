@@ -1,0 +1,341 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Brain,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  Layers,
+  Square,
+  Terminal,
+  Wrench,
+} from 'lucide-react';
+import type {
+  ChatMessage,
+  InteractionReply,
+  InteractionRequest,
+  SessionSummary,
+} from '@deskpilot/protocol';
+import { MarkdownContent } from '../lib/markdown';
+import type { UserPreferences } from '../lib/preferences';
+import { ApprovalCard } from './ApprovalCard';
+import { providerBadgeLabel } from './SessionList';
+import { VoiceComposer } from './VoiceComposer';
+
+interface ChatViewProps {
+  baseUrl: string;
+  token: string;
+  session: SessionSummary;
+  messages: ChatMessage[];
+  pendingInteractions: InteractionRequest[];
+  loadingHistory: boolean;
+  cloudAsrAvailable: boolean;
+  prefs: UserPreferences;
+  onUpdatePrefs: (patch: Partial<UserPreferences>) => void;
+  onBack: () => void;
+  onSendText: (text: string, fromVoice: boolean, enableCommandRouting: boolean) => void;
+  onCancelTurn: () => void;
+  onReplyInteraction: (reply: InteractionReply) => void;
+}
+
+type RenderEntry =
+  | { kind: 'message'; message: ChatMessage }
+  | { kind: 'steps'; id: string; steps: ChatMessage[] };
+
+const SingleStepItem: React.FC<{ message: ChatMessage }> = ({ message }) => {
+  const [open, setOpen] = useState(message.tool?.status === 'running');
+
+  if (message.role === 'reasoning') {
+    return (
+      <div className="step-item reasoning-item">
+        <button type="button" className="collapse-head" onClick={() => setOpen(!open)}>
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          <Brain size={13} />
+          <span className="tool-title">
+            思考过程{message.streaming ? '（思考中...）' : ''}
+          </span>
+        </button>
+        {open && <div className="collapse-body">{message.content}</div>}
+      </div>
+    );
+  }
+
+  const tool = message.tool;
+  const outputText = tool?.output || message.content;
+  const truncatedOutput =
+    outputText && outputText.length > 4000
+      ? `${outputText.slice(0, 4000)}\n\n...（输出较长，已截断显示前 4000 字符）`
+      : outputText;
+
+  return (
+    <div className={`step-item tool-${tool?.status || 'completed'}`}>
+      <button type="button" className="collapse-head" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        {tool?.command ? <Terminal size={13} /> : <Wrench size={13} />}
+        <span className="tool-title">
+          {tool?.name || '工具调用'}
+          {tool?.command ? `: ${tool.command}` : ''}
+        </span>
+        <span className={`tool-badge ${tool?.status || 'completed'}`}>
+          {tool?.status === 'running'
+            ? '执行中'
+            : tool?.status === 'failed'
+              ? '失败'
+              : tool?.status === 'declined'
+                ? '已拒绝'
+                : '完成'}
+        </span>
+      </button>
+      {open && (
+        <div className="collapse-body">
+          {tool?.cwd && <div className="tool-meta">目录：{tool.cwd}</div>}
+          {tool?.input && (
+            <pre className="tool-pre">
+              <code>{tool.input}</code>
+            </pre>
+          )}
+          {tool?.files && tool.files.length > 0 && (
+            <ul className="tool-files">
+              {tool.files.map((f, i) => (
+                <li key={i}>
+                  <span className="file-kind">{f.kind || 'edit'}</span>
+                  <code>{f.path}</code>
+                </li>
+              ))}
+            </ul>
+          )}
+          {truncatedOutput && (
+            <pre className="tool-pre">
+              <code>{truncatedOutput}</code>
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const StepGroupCard: React.FC<{ steps: ChatMessage[]; defaultExpanded: boolean }> = ({
+  steps,
+  defaultExpanded,
+}) => {
+  const hasRunning = steps.some((s) => s.streaming || s.tool?.status === 'running');
+  const [open, setOpen] = useState(hasRunning || defaultExpanded);
+
+  useEffect(() => {
+    if (hasRunning) setOpen(true);
+  }, [hasRunning]);
+
+  useEffect(() => {
+    if (!hasRunning) setOpen(defaultExpanded);
+  }, [defaultExpanded, hasRunning]);
+
+  const toolCount = steps.filter((s) => s.role === 'tool').length;
+  const thinkCount = steps.filter((s) => s.role === 'reasoning').length;
+
+  const summaryParts: string[] = [];
+  if (thinkCount > 0) summaryParts.push(`${thinkCount} 段思考`);
+  if (toolCount > 0) summaryParts.push(`${toolCount} 次工具调用`);
+
+  return (
+    <div className={`step-group-card ${hasRunning ? 'running' : ''}`}>
+      <button type="button" className="step-group-head" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <Layers size={14} />
+        <span className="step-group-label">
+          {hasRunning ? '正在执行步骤' : '执行过程'} · {summaryParts.join(' / ') || `${steps.length} 步`}
+        </span>
+      </button>
+      {open && (
+        <div className="step-group-list">
+          {steps.map((step) => (
+            <SingleStepItem key={step.id} message={step} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const ChatView: React.FC<ChatViewProps> = ({
+  baseUrl,
+  token,
+  session,
+  messages,
+  pendingInteractions,
+  loadingHistory,
+  cloudAsrAvailable,
+  prefs,
+  onUpdatePrefs,
+  onBack,
+  onSendText,
+  onCancelTurn,
+  onReplyInteraction,
+}) => {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const prevSessionIdRef = useRef<string | null>(null);
+
+  // Coalesce consecutive reasoning + tool items into sleek collapsible groups
+  const entries = useMemo<RenderEntry[]>(() => {
+    const result: RenderEntry[] = [];
+    let currentSteps: ChatMessage[] = [];
+
+    const flushSteps = () => {
+      if (currentSteps.length === 0) return;
+      result.push({
+        kind: 'steps',
+        id: `steps-${currentSteps[0].id}`,
+        steps: currentSteps,
+      });
+      currentSteps = [];
+    };
+
+    for (const msg of messages) {
+      if (msg.role === 'tool' || msg.role === 'reasoning') {
+        currentSteps.push(msg);
+      } else {
+        if (msg.role === 'assistant' && !msg.content.trim() && !msg.streaming) {
+          continue;
+        }
+        flushSteps();
+        result.push({ kind: 'message', message: msg });
+      }
+    }
+    flushSteps();
+    return result;
+  }, [messages]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distanceToBottom < 120;
+  };
+
+  // Always jump to bottom when switching sessions
+  useEffect(() => {
+    if (prevSessionIdRef.current !== session.id) {
+      prevSessionIdRef.current = session.id;
+      stickToBottomRef.current = true;
+      requestAnimationFrame(() => {
+        bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+      });
+    }
+  }, [session.id, messages.length]);
+
+  // Smooth scroll on live incoming deltas only when user hasn't scrolled up
+  useEffect(() => {
+    if (stickToBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [messages.length, messages[messages.length - 1]?.content, pendingInteractions.length]);
+
+  const isRunning = session.status === 'running';
+
+  return (
+    <section className="chat-pane">
+      <header className="chat-header">
+        <button type="button" className="icon-btn mobile-only" onClick={onBack} aria-label="返回列表">
+          <ArrowLeft size={19} />
+        </button>
+
+        <div className="chat-header-meta">
+          <div className="chat-title-row">
+            <span className={`provider-tag provider-${session.provider}`}>
+              {providerBadgeLabel(session.provider)}
+            </span>
+            {session.remoteHost && <span className="ssh-badge">SSH</span>}
+            <h2>{session.title}</h2>
+          </div>
+          <div className="chat-sub-row">
+            <Folder size={12} />
+            <span>
+              {session.remoteHost ? `${session.remoteHost} · ${session.cwd}` : session.cwd}
+            </span>
+          </div>
+        </div>
+
+        <div className="chat-header-right">
+          {isRunning ? (
+            <button type="button" className="btn-stop-header" onClick={onCancelTurn}>
+              <Square size={12} fill="currentColor" />
+              <span>停止</span>
+            </button>
+          ) : (
+            <span className={`status-chip status-${session.status}`}>
+              {session.status === 'waiting_approval' && '等你审批'}
+              {session.status === 'waiting_input' && '等你回答'}
+              {session.status === 'error' && '出错'}
+              {session.status === 'idle' && '空闲'}
+            </span>
+          )}
+        </div>
+      </header>
+
+      <div className="chat-messages" ref={scrollRef} onScroll={handleScroll}>
+        {loadingHistory && entries.length === 0 ? (
+          <div className="chat-loading">正在同步电脑端会话历史...</div>
+        ) : entries.length === 0 ? (
+          <div className="chat-empty">
+            <p>会话已就绪，直接输入文字或点击底部麦克风下发任务。</p>
+            <span>手机锁屏或切后台不会中断电脑上正在执行的 Agent 任务。</span>
+          </div>
+        ) : (
+          entries.map((entry) => {
+            if (entry.kind === 'steps') {
+              return (
+                <StepGroupCard
+                  key={entry.id}
+                  steps={entry.steps}
+                  defaultExpanded={prefs.autoExpandSteps}
+                />
+              );
+            }
+            const msg = entry.message;
+            if (msg.role === 'system') {
+              return (
+                <div key={msg.id} className="msg-system">
+                  {msg.content}
+                </div>
+              );
+            }
+            return (
+              <div key={msg.id} className={`msg-row msg-${msg.role}`}>
+                <div className="msg-bubble">
+                  {msg.role === 'user' ? (
+                    <div className="msg-user-text">{msg.content}</div>
+                  ) : (
+                    <MarkdownContent content={msg.content} streaming={msg.streaming} />
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+
+        {pendingInteractions.map((interaction) => (
+          <ApprovalCard
+            key={interaction.id}
+            interaction={interaction}
+            onReply={onReplyInteraction}
+          />
+        ))}
+
+        <div ref={bottomRef} />
+      </div>
+
+      <VoiceComposer
+        baseUrl={baseUrl}
+        token={token}
+        isRunning={isRunning}
+        cloudAsrAvailable={cloudAsrAvailable}
+        prefs={prefs}
+        onUpdatePrefs={onUpdatePrefs}
+        onSendText={onSendText}
+        onCancelTurn={onCancelTurn}
+      />
+    </section>
+  );
+};

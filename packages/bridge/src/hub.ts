@@ -1,0 +1,385 @@
+import {
+  PROTOCOL_VERSION,
+  makeSessionKey,
+  type ChatMessage,
+  type ClientMessage,
+  type InteractionRequest,
+  type ProviderId,
+  type ProviderStatus,
+  type ServerMessage,
+  type SessionSummary,
+} from '@deskpilot/protocol';
+import type { AdapterEvents, AgentAdapter } from './adapters/types.js';
+
+export interface ClientSink {
+  id: string;
+  authenticated: boolean;
+  subscriptions: Set<string>;
+  send(message: ServerMessage): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface SessionHubOptions {
+  token: string;
+  hostName: string;
+  defaultCwd: string;
+  adapters: AgentAdapter[];
+}
+
+export class SessionHub {
+  private readonly adapters = new Map<ProviderId, AgentAdapter>();
+  private readonly clients = new Map<string, ClientSink>();
+  private readonly token: string;
+  private readonly hostName: string;
+  private readonly defaultCwd: string;
+
+  constructor(options: SessionHubOptions) {
+    this.token = options.token;
+    this.hostName = options.hostName;
+    this.defaultCwd = options.defaultCwd;
+    for (const adapter of options.adapters) {
+      this.adapters.set(adapter.id, adapter);
+    }
+  }
+
+  async start(): Promise<void> {
+    const events: AdapterEvents = {
+      onStatusChange: () => {
+        this.broadcast({
+          type: 'providers.updated',
+          providers: this.getProviderStatuses(),
+        });
+      },
+      onSessionUpdated: (session: SessionSummary) => {
+        this.broadcast({
+          type: 'session.updated',
+          session,
+        });
+      },
+      onMessageUpsert: (provider: ProviderId, sessionId: string, message: ChatMessage) => {
+        this.broadcastToSession(provider, sessionId, {
+          type: 'message.upsert',
+          provider,
+          sessionId,
+          message,
+        });
+      },
+      onMessageDelta: (provider, sessionId, messageId, role, delta, turnId) => {
+        this.broadcastToSession(provider, sessionId, {
+          type: 'message.delta',
+          provider,
+          sessionId,
+          messageId,
+          role,
+          delta,
+          turnId,
+        });
+      },
+      onInteractionRequested: (interaction: InteractionRequest) => {
+        this.broadcast({
+          type: 'interaction.requested',
+          interaction,
+        });
+      },
+      onInteractionResolved: (provider, sessionId, interactionId) => {
+        this.broadcast({
+          type: 'interaction.resolved',
+          provider,
+          sessionId,
+          interactionId,
+        });
+      },
+      onNotification: (kind, provider, sessionId, title, body) => {
+        this.broadcast({
+          type: 'notification',
+          kind,
+          provider,
+          sessionId,
+          title,
+          body,
+          createdAt: Date.now(),
+        });
+      },
+    };
+
+    await Promise.all(
+      Array.from(this.adapters.values()).map(async (adapter) => {
+        try {
+          await adapter.init(events);
+        } catch (err) {
+          console.error(`[deskpilot] Failed to initialize ${adapter.id} adapter:`, err);
+        }
+      }),
+    );
+  }
+
+  async stop(): Promise<void> {
+    for (const client of this.clients.values()) {
+      client.close(1001, 'Server shutting down');
+    }
+    this.clients.clear();
+    await Promise.all(
+      Array.from(this.adapters.values()).map((a) => a.dispose().catch(() => {})),
+    );
+  }
+
+  getProviderStatuses(): ProviderStatus[] {
+    return Array.from(this.adapters.values()).map((a) => a.getStatus());
+  }
+
+  async listAllSessions(providerFilter?: ProviderId, limit = 150): Promise<SessionSummary[]> {
+    const targets = providerFilter
+      ? [this.adapters.get(providerFilter)].filter((a): a is AgentAdapter => Boolean(a))
+      : Array.from(this.adapters.values());
+
+    const perAdapterLimit = Math.min(Math.max(limit, 50), 150);
+    const results = await Promise.all(
+      targets.map(async (adapter) => {
+        if (!adapter.getStatus().available) return [];
+        try {
+          return await adapter.listSessions(perAdapterLimit);
+        } catch (err) {
+          console.warn(`[deskpilot] listSessions failed for ${adapter.id}:`, err);
+          return [];
+        }
+      }),
+    );
+
+    return results
+      .flat()
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit);
+  }
+
+  registerClient(client: ClientSink): void {
+    this.clients.set(client.id, client);
+  }
+
+  unregisterClient(clientId: string): void {
+    const client = this.clients.get(clientId);
+    this.clients.delete(clientId);
+    if (client) {
+      for (const key of client.subscriptions) {
+        this.maybeUnwatchSessionKey(key);
+      }
+    }
+  }
+
+  async handleClientMessage(client: ClientSink, msg: ClientMessage): Promise<void> {
+    if (msg.type === 'ping') {
+      client.send({ type: 'pong', ts: msg.ts, serverTime: Date.now() });
+      return;
+    }
+
+    if (msg.type === 'hello') {
+      if (msg.protocolVersion !== PROTOCOL_VERSION) {
+        client.send({
+          type: 'error',
+          code: 'protocol_mismatch',
+          message: `Unsupported protocol version ${msg.protocolVersion}. Expected ${PROTOCOL_VERSION}.`,
+        });
+        client.close(4002, 'Protocol mismatch');
+        return;
+      }
+      if (!this.timingSafeTokenEqual(msg.token)) {
+        client.send({
+          type: 'error',
+          code: 'unauthorized',
+          message: 'Invalid authentication token.',
+        });
+        client.close(4001, 'Unauthorized');
+        return;
+      }
+
+      client.authenticated = true;
+      client.send({
+        type: 'welcome',
+        protocolVersion: PROTOCOL_VERSION,
+        hostName: this.hostName,
+        defaultCwd: this.defaultCwd,
+        providers: this.getProviderStatuses(),
+        serverTime: Date.now(),
+      });
+      return;
+    }
+
+    if (!client.authenticated) {
+      client.send({
+        type: 'error',
+        requestId: 'requestId' in msg ? msg.requestId : undefined,
+        code: 'unauthenticated',
+        message: 'Must send valid hello message first.',
+      });
+      return;
+    }
+
+    try {
+      switch (msg.type) {
+        case 'providers.list': {
+          client.send({
+            type: 'providers.updated',
+            providers: this.getProviderStatuses(),
+          });
+          break;
+        }
+        case 'sessions.list': {
+          const sessions = await this.listAllSessions(msg.provider, msg.limit ?? 150);
+          client.send({
+            type: 'sessions.list.result',
+            requestId: msg.requestId,
+            sessions,
+          });
+          break;
+        }
+        case 'session.subscribe': {
+          const adapter = this.requireAdapter(msg.provider);
+          this.subscribeClient(client, msg.provider, msg.sessionId);
+          const history = await adapter.getHistory(msg.sessionId);
+          client.send({
+            type: 'session.history',
+            requestId: msg.requestId,
+            provider: msg.provider,
+            sessionId: msg.sessionId,
+            session: history.session,
+            messages: history.messages,
+            pendingInteractions: history.pendingInteractions,
+          });
+          break;
+        }
+        case 'session.unsubscribe': {
+          const key = makeSessionKey(msg.provider, msg.sessionId);
+          client.subscriptions.delete(key);
+          this.maybeUnwatchSessionKey(key);
+          break;
+        }
+        case 'session.create': {
+          const adapter = this.requireAdapter(msg.provider);
+          const session = await adapter.createSession({
+            cwd: msg.cwd?.trim() || (msg.remoteHost ? undefined : this.defaultCwd),
+            remoteHost: msg.remoteHost?.trim() || undefined,
+            prompt: msg.prompt,
+            model: msg.model,
+          });
+          this.subscribeClient(client, msg.provider, session.id);
+          client.send({
+            type: 'session.created',
+            requestId: msg.requestId,
+            session,
+          });
+          this.broadcast({
+            type: 'session.updated',
+            session,
+          });
+          break;
+        }
+        case 'prompt.send': {
+          const adapter = this.requireAdapter(msg.provider);
+          this.subscribeClient(client, msg.provider, msg.sessionId);
+          await adapter.sendPrompt(msg.sessionId, msg.prompt, { cwd: msg.cwd });
+          client.send({
+            type: 'ack',
+            requestId: msg.requestId,
+            ok: true,
+          });
+          break;
+        }
+        case 'turn.cancel': {
+          const adapter = this.requireAdapter(msg.provider);
+          await adapter.cancelTurn(msg.sessionId);
+          client.send({
+            type: 'ack',
+            requestId: msg.requestId,
+            ok: true,
+          });
+          break;
+        }
+        case 'interaction.reply': {
+          const adapter = this.requireAdapter(msg.reply.provider);
+          await adapter.respondInteraction(msg.reply);
+          client.send({
+            type: 'ack',
+            requestId: msg.requestId,
+            ok: true,
+          });
+          break;
+        }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      client.send({
+        type: 'error',
+        requestId: 'requestId' in msg ? msg.requestId : undefined,
+        code: 'adapter_error',
+        message,
+      });
+    }
+  }
+
+  private subscribeClient(client: ClientSink, provider: ProviderId, sessionId: string): void {
+    const key = makeSessionKey(provider, sessionId);
+    const hadAny = this.hasAnySubscriber(key);
+    client.subscriptions.add(key);
+    if (!hadAny) {
+      this.adapters.get(provider)?.watchSession?.(sessionId);
+    }
+  }
+
+  private maybeUnwatchSessionKey(key: string): void {
+    if (this.hasAnySubscriber(key)) return;
+    const sep = key.indexOf(':');
+    if (sep <= 0) return;
+    const provider = key.slice(0, sep) as ProviderId;
+    const sessionId = key.slice(sep + 1);
+    this.adapters.get(provider)?.unwatchSession?.(sessionId);
+  }
+
+  private hasAnySubscriber(key: string): boolean {
+    for (const c of this.clients.values()) {
+      if (c.subscriptions.has(key)) return true;
+    }
+    return false;
+  }
+
+  private requireAdapter(provider: ProviderId): AgentAdapter {
+    const adapter = this.adapters.get(provider);
+    if (!adapter) {
+      throw new Error(`Provider "${provider}" is not registered.`);
+    }
+    if (!adapter.getStatus().available) {
+      throw new Error(
+        adapter.getStatus().reason || `Provider "${provider}" is not available on this computer.`,
+      );
+    }
+    return adapter;
+  }
+
+  private broadcast(message: ServerMessage): void {
+    for (const client of this.clients.values()) {
+      if (client.authenticated) {
+        client.send(message);
+      }
+    }
+  }
+
+  private broadcastToSession(
+    provider: ProviderId,
+    sessionId: string,
+    message: ServerMessage,
+  ): void {
+    const key = makeSessionKey(provider, sessionId);
+    for (const client of this.clients.values()) {
+      if (client.authenticated && client.subscriptions.has(key)) {
+        client.send(message);
+      }
+    }
+  }
+
+  private timingSafeTokenEqual(input: string): boolean {
+    if (!input || input.length !== this.token.length) return false;
+    let diff = 0;
+    for (let i = 0; i < input.length; i++) {
+      diff |= input.charCodeAt(i) ^ this.token.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+}
