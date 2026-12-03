@@ -149,8 +149,16 @@ export class SessionHub {
       }),
     );
 
-    return results
-      .flat()
+    const deduped = new Map<string, SessionSummary>();
+    for (const s of results.flat()) {
+      const key = makeSessionKey(s.provider, s.id);
+      const prev = deduped.get(key);
+      if (!prev || s.updatedAt >= prev.updatedAt) {
+        deduped.set(key, s);
+      }
+    }
+
+    return Array.from(deduped.values())
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, limit);
   }
@@ -263,6 +271,7 @@ export class SessionHub {
             remoteHost: msg.remoteHost?.trim() || undefined,
             prompt: msg.prompt,
             model: msg.model,
+            reasoningEffort: msg.reasoningEffort,
           });
           this.subscribeClient(client, msg.provider, session.id);
           client.send({

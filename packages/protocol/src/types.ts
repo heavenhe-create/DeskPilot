@@ -18,6 +18,14 @@ export interface ProviderCapabilities {
   resumeSession: boolean;
 }
 
+export interface ProviderModelOption {
+  id: string;
+  displayName: string;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+  isDefault?: boolean;
+}
+
 export interface ProviderStatus {
   id: ProviderId;
   displayName: string;
@@ -25,6 +33,7 @@ export interface ProviderStatus {
   connected: boolean;
   version?: string;
   reason?: string;
+  models?: ProviderModelOption[];
   capabilities: ProviderCapabilities;
 }
 
@@ -38,6 +47,7 @@ export interface SessionSummary {
   updatedAt: number;
   createdAt: number;
   model?: string;
+  reasoningEffort?: string;
   activeTurnId?: string;
   pendingInteractionCount: number;
   preview?: string;

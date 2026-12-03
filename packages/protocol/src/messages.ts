@@ -47,6 +47,7 @@ export type ClientMessage =
       remoteHost?: string;
       prompt?: string;
       model?: string;
+      reasoningEffort?: string;
     }
   | {
       type: 'prompt.send';

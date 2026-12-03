@@ -204,7 +204,15 @@ export const App: React.FC = () => {
           break;
         }
         case 'sessions.list.result': {
-          setSessions(msg.sessions);
+          const deduped = new Map<string, SessionSummary>();
+          for (const s of msg.sessions) {
+            const key = makeSessionKey(s.provider, s.id);
+            const prev = deduped.get(key);
+            if (!prev || s.updatedAt >= prev.updatedAt) {
+              deduped.set(key, s);
+            }
+          }
+          setSessions(Array.from(deduped.values()));
           break;
         }
         case 'session.updated': {
@@ -252,6 +260,27 @@ export const App: React.FC = () => {
               const next = [...list];
               next[idx] = msg.message;
               return { ...prev, [key]: next };
+            }
+            // Coalesce optimistic local message (user-* / agy-asst-* / claude-asst-*) with persisted transcript message
+            const incomingText = msg.message.content.trim();
+            if (incomingText && (msg.message.role === 'user' || msg.message.role === 'assistant')) {
+              for (let i = list.length - 1; i >= Math.max(0, list.length - 8); i--) {
+                const candidate = list[i];
+                const isOptimisticPair =
+                  (candidate.id.startsWith('user-') && !msg.message.id.startsWith('user-')) ||
+                  (candidate.id.startsWith('agy-asst-') && !msg.message.id.startsWith('agy-asst-')) ||
+                  (candidate.id.startsWith('claude-asst-') && !msg.message.id.startsWith('claude-asst-'));
+                if (
+                  isOptimisticPair &&
+                  candidate.role === msg.message.role &&
+                  candidate.content.trim() === incomingText &&
+                  Math.abs(candidate.createdAt - msg.message.createdAt) < 120_000
+                ) {
+                  const next = [...list];
+                  next[i] = msg.message;
+                  return { ...prev, [key]: next };
+                }
+              }
             }
             return { ...prev, [key]: [...list, msg.message] };
           });
@@ -413,6 +442,8 @@ export const App: React.FC = () => {
     cwd: string,
     prompt?: string,
     remoteHost?: string,
+    model?: string,
+    reasoningEffort?: string,
   ) => {
     clientRef.current?.send({
       type: 'session.create',
@@ -420,6 +451,8 @@ export const App: React.FC = () => {
       cwd,
       remoteHost,
       prompt,
+      model,
+      reasoningEffort,
     });
   };
 
@@ -569,6 +602,7 @@ export const App: React.FC = () => {
         hostName={hostName || activeHost.name}
         defaultCwd={defaultCwd}
         phase={phase}
+        latencyMs={latencyMs}
         providers={providers}
         sessions={sessions}
         activeKey={activeSessionKey}

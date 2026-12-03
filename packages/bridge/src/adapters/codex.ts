@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   InteractionReply,
   InteractionRequest,
+  ProviderModelOption,
   ProviderStatus,
   SessionStatus,
   SessionSummary,
@@ -57,10 +58,21 @@ interface CodexThreadRaw {
   name?: string | null;
   cwd?: string;
   model?: string | null;
+  reasoningEffort?: string | null;
   createdAt?: number;
   updatedAt?: number;
   status?: { type?: string; activeFlags?: string[] };
   turns?: CodexTurnRaw[];
+}
+
+interface CodexModelRaw {
+  id?: string;
+  model?: string;
+  displayName?: string;
+  hidden?: boolean;
+  isDefault?: boolean;
+  defaultReasoningEffort?: string | null;
+  supportedReasoningEfforts?: Array<{ reasoningEffort?: string }>;
 }
 
 interface CodexTurnRaw {
@@ -187,9 +199,12 @@ class CodexEndpoint {
   private readonly pendingRpc = new Map<number, PendingRpc>();
   private readonly resumedThreads = new Set<string>();
   private readonly sessions = new Map<string, SessionSummary>();
+  private readonly preferredModel = new Map<string, string>();
+  private readonly preferredEffort = new Map<string, string>();
   private readonly activeTurns = new Map<string, string>();
   private readonly pendingInteractions = new Map<string, PendingCodexInteraction>();
   private readonly watchers = new Map<string, CodexWatcherState>();
+  private models: ProviderModelOption[] = [];
   private startPromise: Promise<void> | null = null;
   private lastError?: string;
 
@@ -210,6 +225,10 @@ class CodexEndpoint {
 
   get errorReason(): string | undefined {
     return this.lastError;
+  }
+
+  get availableModels(): ProviderModelOption[] {
+    return this.models;
   }
 
   hasInteraction(interactionId: string): boolean {
@@ -256,7 +275,15 @@ class CodexEndpoint {
       sortDirection: 'desc',
     })) as { data?: CodexThreadRaw[] };
 
-    return (res?.data || []).map((t) => this.upsertThreadSummary(t));
+    const byId = new Map<string, SessionSummary>();
+    for (const t of res?.data || []) {
+      const summary = this.upsertThreadSummary(t);
+      const prev = byId.get(summary.id);
+      if (!prev || summary.updatedAt >= prev.updatedAt) {
+        byId.set(summary.id, summary);
+      }
+    }
+    return Array.from(byId.values());
   }
 
   async getHistory(rawThreadId: string): Promise<AdapterSessionHistory> {
@@ -296,6 +323,7 @@ class CodexEndpoint {
     cwd?: string;
     prompt?: string;
     model?: string;
+    reasoningEffort?: string;
   }): Promise<SessionSummary> {
     await this.ensureStarted();
     const res = (await this.rpc('thread/start', {
@@ -304,7 +332,18 @@ class CodexEndpoint {
       approvalPolicy: 'on-request',
     })) as { thread: CodexThreadRaw };
 
-    const summary = this.upsertThreadSummary(res.thread);
+    if (options.model) {
+      this.preferredModel.set(res.thread.id, options.model);
+    }
+    if (options.reasoningEffort) {
+      this.preferredEffort.set(res.thread.id, options.reasoningEffort);
+    }
+
+    const summary = this.upsertThreadSummary({
+      ...res.thread,
+      model: res.thread.model || options.model || null,
+      reasoningEffort: res.thread.reasoningEffort || options.reasoningEffort || null,
+    });
     this.resumedThreads.add(res.thread.id);
 
     if (options.prompt?.trim()) {
@@ -324,10 +363,16 @@ class CodexEndpoint {
       this.resumedThreads.add(rawThreadId);
     }
 
-    const res = (await this.rpc('turn/start', {
+    const turnParams: Record<string, unknown> = {
       threadId: rawThreadId,
       input: [{ type: 'text', text: prompt, text_elements: [] }],
-    })) as { turn?: CodexTurnRaw };
+    };
+    const desiredModel = this.preferredModel.get(rawThreadId);
+    const desiredEffort = this.preferredEffort.get(rawThreadId);
+    if (desiredModel) turnParams.model = desiredModel;
+    if (desiredEffort) turnParams.effort = desiredEffort;
+
+    const res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
 
     if (res?.turn?.id) {
       this.activeTurns.set(rawThreadId, res.turn.id);
@@ -497,6 +542,36 @@ class CodexEndpoint {
     this.writeJson({ method: 'initialized' });
     this.connected = true;
     this.lastError = undefined;
+    await this.fetchAvailableModels();
+  }
+
+  private async fetchAvailableModels(): Promise<void> {
+    try {
+      const res = (await this.rpc('model/list', { limit: 30 }, 8_000)) as {
+        data?: CodexModelRaw[];
+      };
+      const mapped: ProviderModelOption[] = [];
+      for (const m of res?.data || []) {
+        if (m.hidden) continue;
+        const id = (m.model || m.id || '').trim();
+        if (!id) continue;
+        const efforts = (m.supportedReasoningEfforts || [])
+          .map((e) => e.reasoningEffort)
+          .filter((e): e is string => Boolean(e));
+        mapped.push({
+          id,
+          displayName: m.displayName || id,
+          supportedEfforts: efforts.length > 0 ? efforts : undefined,
+          defaultEffort: m.defaultReasoningEffort || undefined,
+          isDefault: Boolean(m.isDefault),
+        });
+      }
+      if (mapped.length > 0) {
+        this.models = mapped;
+      }
+    } catch {
+      // Non-fatal: older Codex servers may not implement model/list
+    }
   }
 
   private rpc(
@@ -818,7 +893,8 @@ class CodexEndpoint {
       status: this.mapThreadStatus(t.status, t.id),
       createdAt,
       updatedAt,
-      model: t.model || prev?.model,
+      model: t.model || prev?.model || this.preferredModel.get(t.id),
+      reasoningEffort: t.reasoningEffort || prev?.reasoningEffort || this.preferredEffort.get(t.id),
       activeTurnId: this.activeTurns.get(t.id) || prev?.activeTurnId,
       pendingInteractionCount: pendingCount,
       preview: t.preview || prev?.preview,
@@ -1151,6 +1227,12 @@ export class CodexAdapter implements AgentAdapter {
       versionStr = `${versionStr || 'local'} · SSH 待连 (${this.sshEndpoints.size})`;
     }
 
+    const models =
+      this.localEndpoint?.availableModels.length
+        ? this.localEndpoint.availableModels
+        : Array.from(this.sshEndpoints.values()).find((ep) => ep.availableModels.length > 0)
+            ?.availableModels;
+
     return {
       id: this.id,
       displayName: this.displayName,
@@ -1158,6 +1240,7 @@ export class CodexAdapter implements AgentAdapter {
       connected,
       version: versionStr || undefined,
       reason: connected ? undefined : this.reason || this.localEndpoint?.errorReason,
+      models,
       capabilities: {
         streaming: true,
         approvals: true,
@@ -1198,6 +1281,7 @@ export class CodexAdapter implements AgentAdapter {
     remoteHost?: string;
     prompt?: string;
     model?: string;
+    reasoningEffort?: string;
   }): Promise<SessionSummary> {
     if (options.remoteHost) {
       const sshEp = this.sshEndpoints.get(options.remoteHost);

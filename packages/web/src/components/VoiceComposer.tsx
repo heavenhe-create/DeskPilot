@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { HelpCircle, Mic, MicOff, Send, Sparkles, Square, X, Zap } from 'lucide-react';
+import { Mic, MicOff, Send, Square } from 'lucide-react';
 import type { UserPreferences } from '../lib/preferences';
 import {
   isMediaRecorderSupported,
@@ -28,7 +28,6 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
   isRunning,
   cloudAsrAvailable,
   prefs,
-  onUpdatePrefs,
   onSendText,
   onCancelTurn,
 }) => {
@@ -36,7 +35,6 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
   const [recording, setRecording] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
-  const [showHelp, setShowHelp] = useState(false);
 
   const voiceMode = prefs.voiceMode;
   const commandRouting = prefs.voiceCommandRouting;
@@ -130,73 +128,10 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
     }
   };
 
+  const showStopButton = Boolean(isRunning) && !text.trim();
+
   return (
     <div className="composer-shell">
-      {showHelp && (
-        <div className="voice-help-card">
-          <div className="voice-help-head">
-            <strong>语音控制说明</strong>
-            <button
-              type="button"
-              className="voice-help-close"
-              onClick={() => setShowHelp(false)}
-              aria-label="关闭说明"
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <ul>
-            <li>
-              <strong>说完自动发送</strong>：开启后说完话直接发给电脑；关闭则会先把识别出的文字填入输入框，方便修改后再点发送。
-            </li>
-            <li>
-              <strong>口令控制</strong>：配合“说完自动发送”使用，直接说
-              <code>停止任务</code>、<code>新建会话</code>、<code>切换到 xxx</code>、
-              <code>刷新列表</code> 会直接执行对应操作，其他内容正常作为提问发送。
-            </li>
-          </ul>
-        </div>
-      )}
-
-      <div className="composer-toolbar">
-        <button
-          type="button"
-          className={`mode-chip ${voiceMode === 'direct' ? 'active' : ''}`}
-          onClick={() =>
-            onUpdatePrefs({ voiceMode: voiceMode === 'direct' ? 'preview' : 'direct' })
-          }
-        >
-          <Zap size={12} />
-          <span>说完自动发送：{voiceMode === 'direct' ? '开' : '关'}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`mode-chip ${commandRouting ? 'active' : ''}`}
-          onClick={() => onUpdatePrefs({ voiceCommandRouting: !commandRouting })}
-        >
-          <Sparkles size={12} />
-          <span>口令控制：{commandRouting ? '开' : '关'}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`help-chip ${showHelp ? 'active' : ''}`}
-          onClick={() => setShowHelp((v) => !v)}
-          aria-label="语音功能说明"
-          title="查看语音控制说明"
-        >
-          <HelpCircle size={13} />
-        </button>
-
-        {isRunning && (
-          <button type="button" className="stop-pill" onClick={onCancelTurn}>
-            <Square size={11} fill="currentColor" />
-            <span>停止任务</span>
-          </button>
-        )}
-      </div>
-
       {recording && (
         <div className="voice-live-banner">
           <span className="voice-pulse" />
@@ -240,18 +175,30 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
             e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
           }}
           onKeyDown={handleKeyDown}
-          placeholder="输入消息，或点左侧语音..."
+          placeholder={isRunning ? '任务运行中，点击右侧停止...' : '输入消息，或点左侧语音...'}
         />
 
-        <button
-          type="button"
-          className="send-btn"
-          disabled={disabled || !text.trim()}
-          onClick={submitCurrentText}
-          aria-label="发送"
-        >
-          <Send size={17} />
-        </button>
+        {showStopButton ? (
+          <button
+            type="button"
+            className="send-btn stop-mode"
+            onClick={onCancelTurn}
+            aria-label="停止任务"
+            title="停止当前任务"
+          >
+            <Square size={15} fill="currentColor" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="send-btn"
+            disabled={disabled || !text.trim()}
+            onClick={submitCurrentText}
+            aria-label="发送"
+          >
+            <Send size={17} />
+          </button>
+        )}
       </div>
     </div>
   );

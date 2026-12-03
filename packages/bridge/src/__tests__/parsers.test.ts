@@ -6,7 +6,9 @@ import {
   decodeAntigravitySessionId,
   encodeAntigravitySessionId,
   inferProjectRootFromPath,
+  parseAgyModelsOutput,
   parseAntigravityTranscriptMessages,
+  parseWorkspaceUriToPath,
   readAntigravitySessionSummary,
 } from '../adapters/antigravity.js';
 import {
@@ -182,7 +184,8 @@ describe('Antigravity transcript parser', () => {
     );
     expect(summary?.provider).toBe('antigravity');
     expect(summary?.title).toBe('帮我总结一下今天的构建结果');
-    expect(summary?.model).toBe('gemini-4-neon-high');
+    expect(summary?.model).toBe('gemini-4-neon');
+    expect(summary?.reasoningEffort).toBe('high');
 
     const messages = parseAntigravityTranscriptMessages(
       filePath,
@@ -241,6 +244,36 @@ describe('Antigravity transcript parser', () => {
       remoteHost: 'dev-server',
       rawSessionId: '829d3308-98cd-4081-92d3-0843de0fffd6',
     });
+
+    const parsedModels = parseAgyModelsOutput([
+      'gemini-4-neon-high\tGemini 4 Neon (High)',
+      'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+      'gemini-4-neon-low\tGemini 4 Neon (Low)',
+      'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+    ].join('\n'));
+    expect(parsedModels.models).toEqual([
+      {
+        id: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon',
+        supportedEfforts: ['low', 'high', 'xhigh'],
+        defaultEffort: 'high',
+        isDefault: true,
+      },
+      {
+        id: 'gemini-pro-orchestrator-neon',
+        displayName: 'Orchestrator (Neon)',
+        supportedEfforts: undefined,
+        defaultEffort: undefined,
+        isDefault: false,
+      },
+    ]);
+    expect(parsedModels.variantIds.has('gemini-4-neon-xhigh')).toBe(true);
+    expect(parseWorkspaceUriToPath('["file:///d%3A/dev_workspace/local-seek"]')).toBe(
+      'd:\\dev_workspace\\local-seek',
+    );
+    expect(parseWorkspaceUriToPath('["file:///studio/alice/demo-repo"]')).toBe(
+      '/studio/alice/demo-repo',
+    );
   });
 });
 

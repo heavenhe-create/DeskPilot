@@ -1,12 +1,14 @@
-import { type ChildProcess } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import type {
   ChatMessage,
   InteractionReply,
+  ProviderModelOption,
   ProviderStatus,
   SessionSummary,
 } from '@deskpilot/protocol';
@@ -24,6 +26,7 @@ interface AgyTranscriptEntry {
   source?: string;
   type?: string;
   status?: string;
+  error?: string;
   created_at?: string;
   model?: string;
   content?: string;
@@ -53,6 +56,12 @@ interface RemoteAgyHostState {
   lastScanAt: number;
 }
 
+interface AgySummaryDbMeta {
+  title?: string;
+  cwd?: string;
+  running?: boolean;
+}
+
 interface RemoteScanItem {
   id: string;
   origin: 'cli' | 'desktop';
@@ -62,6 +71,11 @@ interface RemoteScanItem {
   size: number;
   unchanged?: boolean;
   compactText?: string;
+  summaryMeta?: {
+    title?: string;
+    workspaceUris?: string;
+    status?: string;
+  };
 }
 
 interface RemoteTranscriptPayload {
@@ -75,6 +89,174 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const CONTINUATION_MARKER_PREFIX = '[DESKPILOT_CONTINUATION:';
 const LEGACY_CONTINUATION_PREFIX = '以下是之前 Antigravity 桌面端会话的最近上下文';
 const REMOTE_SCAN_TTL_MS = 4_000;
+const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const nodeRequire = createRequire(import.meta.url);
+
+export function parseWorkspaceUriToPath(rawUris?: string): string | undefined {
+  if (!rawUris) return undefined;
+  let first = '';
+  try {
+    const parsed = JSON.parse(rawUris) as unknown;
+    if (Array.isArray(parsed) && typeof parsed[0] === 'string') {
+      first = parsed[0];
+    }
+  } catch {
+    first = rawUris;
+  }
+  if (!first) return undefined;
+  let decoded = first.trim();
+  if (/^file:\/\//i.test(decoded)) {
+    decoded = decoded.replace(/^file:\/\//i, '');
+  }
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // keep raw if malformed percent-encoding
+  }
+  // Windows file URI: /d:/dev_workspace/foo -> d:\dev_workspace\foo
+  if (/^\/[A-Za-z]:\//.test(decoded)) {
+    return decoded.slice(1).replace(/\//g, '\\').replace(/\\+$/, '');
+  }
+  if (/^[A-Za-z]:\//.test(decoded)) {
+    return decoded.replace(/\//g, '\\').replace(/\\+$/, '');
+  }
+  return decoded.replace(/\/+$/, '') || undefined;
+}
+
+interface SqliteDbLike {
+  prepare(sql: string): { all(): Array<Record<string, unknown>> };
+  close(): void;
+}
+type SqliteCtorLike = new (path: string, opts?: { readOnly?: boolean }) => SqliteDbLike;
+
+function loadLocalSummaryDbMap(): Map<string, AgySummaryDbMeta> {
+  const result = new Map<string, AgySummaryDbMeta>();
+  let DatabaseSyncCtor: SqliteCtorLike | null = null;
+
+  try {
+    const mod = nodeRequire('node:sqlite') as { DatabaseSync?: SqliteCtorLike };
+    DatabaseSyncCtor = mod?.DatabaseSync || null;
+  } catch {
+    return result;
+  }
+  if (!DatabaseSyncCtor) return result;
+
+  // Read cli DB first, then desktop DB so desktop summarized titles & live status win
+  for (const sub of ['antigravity-cli', 'antigravity']) {
+    const dbPath = path.join(os.homedir(), '.gemini', sub, 'conversation_summaries.db');
+    if (!fs.existsSync(dbPath)) continue;
+    let db: SqliteDbLike | null = null;
+    try {
+      db = new DatabaseSyncCtor(dbPath, { readOnly: true });
+      const rows = db
+        .prepare(
+          'SELECT conversation_id, title, workspace_uris, status FROM conversation_summaries',
+        )
+        .all();
+      for (const row of rows) {
+        const id = typeof row.conversation_id === 'string' ? row.conversation_id : '';
+        if (!id) continue;
+        const prev = result.get(id);
+        const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : undefined;
+        const cwd =
+          typeof row.workspace_uris === 'string'
+            ? parseWorkspaceUriToPath(row.workspace_uris)
+            : undefined;
+        const statusStr = typeof row.status === 'string' ? row.status : '';
+        const running = statusStr === 'CASCADE_RUN_STATUS_RUNNING';
+        result.set(id, {
+          title: title || prev?.title,
+          cwd: cwd || prev?.cwd,
+          running: running || prev?.running,
+        });
+      }
+    } catch {
+      // Ignore locked/missing table errors gracefully
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return result;
+}
+
+export function splitAgyModelAndEffort(rawModel?: string): {
+  model?: string;
+  reasoningEffort?: string;
+} {
+  if (!rawModel) return {};
+  const trimmed = rawModel.trim();
+  const match = trimmed.match(/^(.+)-(low|medium|high|xhigh|max)$/i);
+  if (match) {
+    return {
+      model: match[1],
+      reasoningEffort: match[2].toLowerCase(),
+    };
+  }
+  return { model: trimmed };
+}
+
+export function parseAgyModelsOutput(stdout: string): {
+  models: ProviderModelOption[];
+  variantIds: Set<string>;
+} {
+  const variantIds = new Set<string>();
+  const grouped = new Map<
+    string,
+    { id: string; displayName: string; efforts: Set<string>; defaultEffort?: string }
+  >();
+
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.includes('\t')) continue;
+    const [rawId, rawLabel] = trimmed.split('\t').map((s) => s.trim());
+    if (!rawId || !rawLabel) continue;
+    variantIds.add(rawId);
+
+    const { model: baseId, reasoningEffort } = splitAgyModelAndEffort(rawId);
+    const key = baseId || rawId;
+    const cleanLabel = rawLabel.replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i, '').trim();
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = {
+        id: key,
+        displayName: cleanLabel || rawLabel,
+        efforts: new Set<string>(),
+        defaultEffort: reasoningEffort,
+      };
+      grouped.set(key, entry);
+    }
+    if (reasoningEffort) {
+      entry.efforts.add(reasoningEffort);
+      if (reasoningEffort === 'high') {
+        entry.defaultEffort = 'high';
+      }
+    }
+  }
+
+  const models: ProviderModelOption[] = [];
+  let isFirst = true;
+  for (const entry of grouped.values()) {
+    const sortedEfforts = Array.from(entry.efforts).sort((a, b) => {
+      const ia = EFFORT_ORDER.indexOf(a);
+      const ib = EFFORT_ORDER.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    models.push({
+      id: entry.id,
+      displayName: entry.displayName,
+      supportedEfforts: sortedEfforts.length > 0 ? sortedEfforts : undefined,
+      defaultEffort: entry.defaultEffort || sortedEfforts[0],
+      isDefault: isFirst,
+    });
+    isFirst = false;
+  }
+
+  return { models, variantIds };
+}
 
 export function encodeAntigravitySessionId(
   remoteHost: string | undefined,
@@ -256,6 +438,8 @@ export class AntigravityAdapter implements AgentAdapter {
   private sshBin: ResolvedCli | null = null;
   private version?: string;
   private reason?: string;
+  private models: ProviderModelOption[] = [];
+  private variantIds = new Set<string>();
   private events: AdapterEvents | null = null;
   private readonly extraSshHosts: string[];
   private readonly remoteHosts = new Map<string, RemoteAgyHostState>();
@@ -284,6 +468,7 @@ export class AntigravityAdapter implements AgentAdapter {
     if (this.resolved) {
       this.version = getCliVersion(this.resolved);
       this.scanLocalSessions(60);
+      await this.fetchAvailableModels();
     } else {
       this.reason =
         '未检测到 Antigravity CLI (agy)，请运行官方安装脚本安装后即可自动启用';
@@ -353,6 +538,7 @@ export class AntigravityAdapter implements AgentAdapter {
       connected: anyAvailable,
       version: versionParts.length > 0 ? versionParts.join(' · ') : undefined,
       reason: anyAvailable ? undefined : this.reason,
+      models: this.models.length > 0 ? this.models : undefined,
       capabilities: {
         streaming: true,
         approvals: false,
@@ -402,11 +588,17 @@ export class AntigravityAdapter implements AgentAdapter {
       : [];
 
     const memMessages = this.memoryMessages.get(sessionId) || [];
+    const hasPersisted = diskMessages.length > 0 || linkedMessages.length > 0;
+    const isActive = this.activeProcs.has(sessionId);
 
     const byId = new Map<string, ChatMessage>();
     for (const m of diskMessages) byId.set(m.id, m);
     for (const m of linkedMessages) byId.set(m.id, m);
-    for (const m of memMessages) byId.set(m.id, m);
+    for (const m of memMessages) {
+      if (isActive || !hasPersisted || m.id.startsWith('err-') || m.id.startsWith('agy-bridge-note-')) {
+        byId.set(m.id, m);
+      }
+    }
 
     const messages = Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
     const summary = this.sessions.get(sessionId) || {
@@ -431,6 +623,7 @@ export class AntigravityAdapter implements AgentAdapter {
     cwd?: string;
     prompt?: string;
     model?: string;
+    reasoningEffort?: string;
     remoteHost?: string;
   }): Promise<SessionSummary> {
     const remoteHost = options.remoteHost?.trim() || undefined;
@@ -449,6 +642,7 @@ export class AntigravityAdapter implements AgentAdapter {
         createdAt: now,
         updatedAt: now,
         model: options.model,
+        reasoningEffort: options.reasoningEffort,
         pendingInteractionCount: 0,
       };
       this.sessions.set(publicId, summary);
@@ -474,6 +668,7 @@ export class AntigravityAdapter implements AgentAdapter {
       createdAt: now,
       updatedAt: now,
       model: options.model,
+      reasoningEffort: options.reasoningEffort,
       pendingInteractionCount: 0,
     };
     this.sessions.set(localId, summary);
@@ -530,6 +725,7 @@ export class AntigravityAdapter implements AgentAdapter {
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       model: existing?.model,
+      reasoningEffort: existing?.reasoningEffort,
       pendingInteractionCount: 0,
     };
     this.sessions.set(sessionId, summary);
@@ -581,12 +777,33 @@ export class AntigravityAdapter implements AgentAdapter {
       this.events?.onMessageUpsert(this.id, sessionId, hintMsg);
     }
 
-    const args = ['--print', effectivePrompt, '--output-format', 'stream-json'];
+    const args = [
+      '--print',
+      effectivePrompt,
+      '--output-format',
+      'stream-json',
+      // Non-interactive print mode cannot prompt a TTY for tool approvals;
+      // allow workspace edits & commands while still honoring user deny rules in settings.json.
+      '--settings',
+      JSON.stringify({ toolPermission: 'always-proceed', agentMode: 'accept-edits' }),
+    ];
     if (cliConvId) {
       args.push('--conversation', cliConvId);
     }
     if (existing?.model) {
-      args.push('--model', existing.model);
+      const candidateVariant = existing.reasoningEffort
+        ? `${existing.model}-${existing.reasoningEffort}`
+        : undefined;
+      if (candidateVariant && this.variantIds.has(candidateVariant)) {
+        args.push('--model', candidateVariant);
+      } else {
+        args.push('--model', existing.model);
+        if (existing.reasoningEffort) {
+          args.push('--effort', existing.reasoningEffort);
+        }
+      }
+    } else if (existing?.reasoningEffort) {
+      args.push('--effort', existing.reasoningEffort);
     }
 
     let child: ChildProcess;
@@ -626,9 +843,11 @@ export class AntigravityAdapter implements AgentAdapter {
         const initObj = ev.init as { model?: string; cwd?: string } | undefined;
         const cur = this.sessions.get(sessionId);
         if (cur && initObj) {
+          const parsedInitModel = splitAgyModelAndEffort(initObj.model);
           const updated: SessionSummary = {
             ...cur,
-            model: initObj.model || cur.model,
+            model: parsedInitModel.model || cur.model,
+            reasoningEffort: parsedInitModel.reasoningEffort || cur.reasoningEffort,
             cwd: initObj.cwd || cur.cwd,
           };
           this.sessions.set(sessionId, updated);
@@ -642,6 +861,11 @@ export class AntigravityAdapter implements AgentAdapter {
           thinking_delta?: string;
           tool_name?: string;
           step_index?: number;
+          tool_info?: {
+            name?: string;
+            parameters?: Record<string, unknown>;
+            output?: string;
+          };
         };
 
         if (typeof su.thinking_delta === 'string' && su.thinking_delta) {
@@ -668,19 +892,37 @@ export class AntigravityAdapter implements AgentAdapter {
           su.step_type &&
           su.step_type !== 'user_input' &&
           su.step_type !== 'agent_response' &&
-          su.tool_name
+          su.tool_name &&
+          !IGNORED_INTERNAL_TOOLS.has(su.tool_name)
         ) {
           const toolId = `agy-tool-${su.step_index ?? crypto.randomUUID()}`;
+          const params = su.tool_info?.parameters;
+          const cmd = typeof params?.CommandLine === 'string' ? params.CommandLine : undefined;
+          const filePath = typeof params?.Path === 'string' ? params.Path : undefined;
+          const isTerminalState =
+            su.state === 'DONE' ||
+            su.state === 'ERROR' ||
+            su.state === 'FAILED' ||
+            su.state === 'CANCELLED';
+          const toolStatus =
+            su.state === 'DONE'
+              ? 'completed'
+              : su.state === 'ERROR' || su.state === 'FAILED' || su.state === 'CANCELLED'
+                ? 'failed'
+                : 'running';
           const toolMsg: ChatMessage = {
             id: toolId,
             sessionId,
             role: 'tool',
             content: typeof su.text_delta === 'string' ? su.text_delta : '',
             createdAt: Date.now(),
-            streaming: su.state !== 'DONE',
+            streaming: !isTerminalState,
             tool: {
-              name: su.tool_name,
-              status: su.state === 'DONE' ? 'completed' : 'running',
+              name: filePath ? `${su.tool_name} · ${path.basename(filePath)}` : su.tool_name,
+              status: toolStatus,
+              command: cmd,
+              input: params ? JSON.stringify(params, null, 2) : undefined,
+              output: typeof su.tool_info?.output === 'string' ? su.tool_info.output : undefined,
             },
           };
           this.appendMemoryMessage(sessionId, toolMsg);
@@ -778,11 +1020,95 @@ export class AntigravityAdapter implements AgentAdapter {
       }
 
       if (remoteHostState) {
-        void this.scanRemoteHostSessions(remoteHostState, 40, true);
+        void this.scanRemoteHostSessions(remoteHostState, 40, true).then(() =>
+          this.reseedRemoteWatcher(sessionId, remoteHostState!),
+        );
       } else {
         this.scanLocalSessions(40);
+        this.reseedLocalWatcher(sessionId);
+      }
+      // Prune temporary optimistic turn messages once persisted on disk
+      const curMem = this.memoryMessages.get(sessionId);
+      if (curMem && curMem.length > 0) {
+        const kept = curMem.filter(
+          (m) => m.id.startsWith('err-') || m.id.startsWith('agy-bridge-note-'),
+        );
+        if (kept.length > 0) this.memoryMessages.set(sessionId, kept);
+        else this.memoryMessages.delete(sessionId);
       }
     });
+  }
+
+  private fetchAvailableModels(): Promise<void> {
+    if (!this.resolved) return Promise.resolve();
+    const bin = this.resolved;
+    return new Promise((resolve) => {
+      execFile(
+        bin.command,
+        [...bin.argsPrefix, 'models'],
+        { encoding: 'utf8', timeout: 8_000, windowsHide: true },
+        (err, stdout) => {
+          if (!err && stdout) {
+            const parsed = parseAgyModelsOutput(stdout);
+            if (parsed.models.length > 0) {
+              this.models = parsed.models;
+              this.variantIds = parsed.variantIds;
+            }
+          }
+          resolve();
+        },
+      );
+    });
+  }
+
+  private reseedLocalWatcher(sessionId: string): void {
+    const state = this.watchers.get(sessionId);
+    const meta = this.discovered.get(sessionId);
+    if (!state || !meta || meta.remoteHost || !fs.existsSync(meta.transcriptPath)) return;
+    try {
+      const stat = fs.statSync(meta.transcriptPath);
+      state.lastSize = stat.size;
+      state.lastMtimeMs = stat.mtimeMs;
+      state.wasRunning = false;
+      const latest = parseAntigravityTranscriptMessages(
+        meta.transcriptPath,
+        sessionId,
+        meta.fullTranscriptPath,
+      );
+      state.signatures.clear();
+      for (const m of latest) {
+        state.signatures.set(m.id, messageSignature(m));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private async reseedRemoteWatcher(
+    sessionId: string,
+    hostState: RemoteAgyHostState,
+  ): Promise<void> {
+    const state = this.watchers.get(sessionId);
+    const meta = this.discovered.get(sessionId);
+    if (!state || !meta || !meta.remoteHost) return;
+    try {
+      const fetched = await this.fetchRemoteTranscript(hostState, meta);
+      if (!fetched) return;
+      state.lastSize = fetched.size;
+      state.lastMtimeMs = fetched.mtimeMs;
+      state.wasRunning = false;
+      const latest = parseAntigravityTranscriptContent(
+        fetched.compact,
+        sessionId,
+        fetched.full,
+      );
+      state.signatures.clear();
+      for (const m of latest) {
+        state.signatures.set(m.id, messageSignature(m));
+      }
+    } catch {
+      // ignore
+    }
   }
 
   async cancelTurn(sessionId: string): Promise<void> {
@@ -972,8 +1298,29 @@ export class AntigravityAdapter implements AgentAdapter {
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const cp = require('child_process');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const cfg = JSON.parse(Buffer.from(process.argv[2], 'base64').toString('utf8'));
+const summaryMap = {};
+try {
+  const py = [
+    'import sqlite3, os, json',
+    'out = {}',
+    'for sub in ("antigravity-cli", "antigravity"):',
+    '  p = os.path.expanduser(f"~/.gemini/{sub}/conversation_summaries.db")',
+    '  if not os.path.exists(p): continue',
+    '  try:',
+    '    con = sqlite3.connect("file:" + p + "?mode=ro", uri=True)',
+    '    for cid, title, uris, st in con.execute("SELECT conversation_id, title, workspace_uris, status FROM conversation_summaries"):',
+    '      prev = out.get(cid) or {}',
+    '      out[cid] = {"title": (title or "").strip() or prev.get("title"), "workspaceUris": uris or prev.get("workspaceUris"), "status": st or prev.get("status")}',
+    '    con.close()',
+    '  except Exception: pass',
+    'print(json.dumps(out, ensure_ascii=False))',
+  ].join('\\n');
+  const raw = cp.execFileSync('python3', ['-c', py], { encoding: 'utf8', timeout: 4000 });
+  Object.assign(summaryMap, JSON.parse(raw.trim() || '{}'));
+} catch {}
 const roots = [
   { dir: path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'), origin: 'cli' },
   { dir: path.join(os.homedir(), '.gemini', 'antigravity', 'brain'), origin: 'desktop' },
@@ -1007,9 +1354,10 @@ for (const item of candidates) {
   if (seen.has(item.id)) continue;
   seen.add(item.id);
   if (seen.size > cfg.limit) break;
+  const summaryMeta = summaryMap[item.id];
   const prev = cfg.known[item.id];
   if (prev && prev[0] === Math.round(item.mtimeMs) && prev[1] === item.size) {
-    out.push({ ...item, unchanged: true });
+    out.push({ ...item, unchanged: true, summaryMeta });
     continue;
   }
   try {
@@ -1025,7 +1373,7 @@ for (const item of candidates) {
       fs.closeSync(fd);
       compactText = head.subarray(0, hRead).toString('utf8') + '\\n' + tail.subarray(0, tRead).toString('utf8');
     }
-    out.push({ ...item, compactText });
+    out.push({ ...item, compactText, summaryMeta });
   } catch {}
 }
 process.stdout.write(JSON.stringify(out) + '\\n');
@@ -1055,7 +1403,20 @@ process.stdout.write(JSON.stringify(out) + '\\n');
 
       for (const item of items) {
         const publicId = encodeAntigravitySessionId(hostState.spec.alias, item.id);
+        const dbTitle = item.summaryMeta?.title?.trim() || undefined;
+        const dbCwd = parseWorkspaceUriToPath(item.summaryMeta?.workspaceUris);
+        const dbRunning = item.summaryMeta?.status === 'CASCADE_RUN_STATUS_RUNNING';
+
         if (item.unchanged && this.discovered.has(publicId)) {
+          const cur = this.sessions.get(publicId);
+          if (cur) {
+            this.sessions.set(publicId, {
+              ...cur,
+              title: dbTitle || cur.title,
+              cwd: dbCwd || cur.cwd,
+              status: this.activeProcs.has(publicId) || dbRunning ? 'running' : 'idle',
+            });
+          }
           continue;
         }
         if (typeof item.compactText !== 'string') continue;
@@ -1069,6 +1430,12 @@ process.stdout.write(JSON.stringify(out) + '\\n');
         );
         if (!inspected) continue;
 
+        const enrichedSummary: SessionSummary = {
+          ...inspected.summary,
+          title: dbTitle || inspected.summary.title,
+          cwd: dbCwd || inspected.summary.cwd,
+        };
+
         this.discovered.set(publicId, {
           id: publicId,
           rawId: item.id,
@@ -1078,7 +1445,7 @@ process.stdout.write(JSON.stringify(out) + '\\n');
           fullTranscriptPath: item.fullTranscriptPath,
           mtimeMs: item.mtimeMs,
           size: item.size,
-          summary: inspected.summary,
+          summary: enrichedSummary,
         });
 
         if (inspected.isContinuation || (item.origin === 'cli' && linkedRawCliIds.has(item.id))) {
@@ -1091,12 +1458,13 @@ process.stdout.write(JSON.stringify(out) + '\\n');
 
         const existing = this.sessions.get(publicId);
         this.sessions.set(publicId, {
-          ...inspected.summary,
-          status: this.activeProcs.has(publicId)
-            ? 'running'
-            : existing?.status === 'running'
+          ...enrichedSummary,
+          status:
+            this.activeProcs.has(publicId) || dbRunning
               ? 'running'
-              : 'idle',
+              : existing?.status === 'running' && !item.summaryMeta?.status
+                ? 'running'
+                : 'idle',
         });
       }
     } catch {
@@ -1220,10 +1588,16 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
     }
 
     const memMessages = this.memoryMessages.get(sessionId) || [];
+    const hasPersisted = diskMessages.length > 0 || linkedMessages.length > 0;
+    const isActive = this.activeProcs.has(sessionId);
     const byId = new Map<string, ChatMessage>();
     for (const m of diskMessages) byId.set(m.id, m);
     for (const m of linkedMessages) byId.set(m.id, m);
-    for (const m of memMessages) byId.set(m.id, m);
+    for (const m of memMessages) {
+      if (isActive || !hasPersisted || m.id.startsWith('err-') || m.id.startsWith('agy-bridge-note-')) {
+        byId.set(m.id, m);
+      }
+    }
 
     const messages = Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
     const summary = this.sessions.get(sessionId) || {
@@ -1518,6 +1892,7 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const summaryDbMap = loadLocalSummaryDbMap();
     const linkedCliIds = new Set<string>();
     for (const [parentKey, linkedId] of this.cliConversationMap.entries()) {
       if (!decodeAntigravitySessionId(parentKey).remoteHost) {
@@ -1539,6 +1914,13 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
       );
       if (!inspected) continue;
 
+      const dbMeta = summaryDbMap.get(item.id);
+      const enrichedSummary: SessionSummary = {
+        ...inspected.summary,
+        title: dbMeta?.title || inspected.summary.title,
+        cwd: dbMeta?.cwd || inspected.summary.cwd,
+      };
+
       this.discovered.set(item.id, {
         id: item.id,
         rawId: item.id,
@@ -1547,7 +1929,7 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
         fullTranscriptPath: item.fullTranscriptPath,
         mtimeMs: item.mtimeMs,
         size: item.size,
-        summary: inspected.summary,
+        summary: enrichedSummary,
       });
 
       // Hide bridged CLI continuation sessions from top-level list so they never duplicate desktop sessions
@@ -1561,12 +1943,13 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
 
       const existing = this.sessions.get(item.id);
       this.sessions.set(item.id, {
-        ...inspected.summary,
-        status: this.activeProcs.has(item.id)
-          ? 'running'
-          : existing?.status === 'running'
+        ...enrichedSummary,
+        status:
+          this.activeProcs.has(item.id) || dbMeta?.running
             ? 'running'
-            : 'idle',
+            : existing?.status === 'running' && dbMeta === undefined
+              ? 'running'
+              : 'idle',
       });
     }
   }
@@ -1711,7 +2094,7 @@ export function inspectAntigravityTranscriptContent(
           if (ts > updatedAt) updatedAt = ts;
         }
       }
-      if (!model && entry.model) {
+      if (entry.model) {
         model = entry.model;
       }
       if (!inferredCwd) {
@@ -1735,6 +2118,7 @@ export function inspectAntigravityTranscriptContent(
     }
 
     if (!title) return null;
+    const splitModel = splitAgyModelAndEffort(model);
     return {
       isContinuation,
       parentSessionId,
@@ -1749,7 +2133,8 @@ export function inspectAntigravityTranscriptContent(
         status: 'idle',
         createdAt,
         updatedAt,
-        model,
+        model: splitModel.model,
+        reasoningEffort: splitModel.reasoningEffort,
         pendingInteractionCount: 0,
         preview: title,
       },
@@ -1879,6 +2264,14 @@ export function parseAntigravityTranscriptContent(
           createdAt: ts,
         });
       }
+    } else if (entry.type === 'GENERIC' && entry.status === 'ERROR' && entry.error) {
+      messages.push({
+        id: `${idPrefix}agy-err-${step}`,
+        sessionId,
+        role: 'system',
+        content: `执行错误：${entry.error.trim().slice(0, 400)}`,
+        createdAt: ts,
+      });
     }
   }
 

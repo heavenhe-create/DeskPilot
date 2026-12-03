@@ -7,9 +7,32 @@ import readline from 'node:readline';
 import type {
   ChatMessage,
   InteractionReply,
+  ProviderModelOption,
   ProviderStatus,
   SessionSummary,
 } from '@deskpilot/protocol';
+
+const CLAUDE_MODELS: ProviderModelOption[] = [
+  {
+    id: 'sonnet',
+    displayName: 'Claude Sonnet',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'high',
+    isDefault: true,
+  },
+  {
+    id: 'opus',
+    displayName: 'Claude Opus',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'high',
+  },
+  {
+    id: 'haiku',
+    displayName: 'Claude Haiku',
+    supportedEfforts: ['low', 'medium', 'high'],
+    defaultEffort: 'medium',
+  },
+];
 import type { AdapterEvents, AdapterSessionHistory, AgentAdapter } from './types.js';
 import { getCliVersion, resolveCliBinary, spawnResolvedCli, type ResolvedCli } from '../utils/cliSpawn.js';
 
@@ -81,6 +104,7 @@ export class ClaudeAdapter implements AgentAdapter {
       connected: Boolean(this.resolved),
       version: this.version,
       reason: this.reason,
+      models: this.resolved ? CLAUDE_MODELS : undefined,
       capabilities: {
         streaming: true,
         approvals: false,
@@ -133,6 +157,7 @@ export class ClaudeAdapter implements AgentAdapter {
     cwd?: string;
     prompt?: string;
     model?: string;
+    reasoningEffort?: string;
   }): Promise<SessionSummary> {
     if (!this.resolved) {
       throw new Error(this.reason || 'Claude Code CLI is not installed.');
@@ -148,6 +173,7 @@ export class ClaudeAdapter implements AgentAdapter {
       createdAt: now,
       updatedAt: now,
       model: options.model,
+      reasoningEffort: options.reasoningEffort,
       pendingInteractionCount: 0,
     };
     this.sessions.set(sessionId, summary);
@@ -196,6 +222,7 @@ export class ClaudeAdapter implements AgentAdapter {
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       model: existing?.model,
+      reasoningEffort: existing?.reasoningEffort,
       pendingInteractionCount: 0,
     };
     this.sessions.set(sessionId, summary);
@@ -210,6 +237,9 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     if (existing?.model) {
       args.push('--model', existing.model);
+    }
+    if (existing?.reasoningEffort) {
+      args.push('--effort', existing.reasoningEffort);
     }
 
     const child = spawnResolvedCli(this.resolved, args, {
@@ -342,7 +372,26 @@ export class ClaudeAdapter implements AgentAdapter {
         }
       }
       this.scanLocalSessions(30);
+      this.reseedLocalWatcher(sessionId);
     });
+  }
+
+  private reseedLocalWatcher(sessionId: string): void {
+    const state = this.watchers.get(sessionId);
+    const filePath = this.sessionFiles.get(sessionId);
+    if (!state || !filePath || !fs.existsSync(filePath)) return;
+    try {
+      const stat = fs.statSync(filePath);
+      state.lastSize = stat.size;
+      state.lastMtimeMs = stat.mtimeMs;
+      const latest = parseClaudeJsonlMessages(filePath, sessionId);
+      state.signatures.clear();
+      for (const m of latest) {
+        state.signatures.set(m.id, `${m.role}:${m.content.length}:${m.content.slice(-48)}`);
+      }
+    } catch {
+      // ignore
+    }
   }
 
   async cancelTurn(sessionId: string): Promise<void> {

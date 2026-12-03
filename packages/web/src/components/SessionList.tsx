@@ -1,11 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Cpu,
   Folder,
   FolderKanban,
   FolderOpen,
+  Menu,
   Plus,
   RefreshCw,
   Search,
@@ -15,7 +17,12 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { ProviderId, ProviderStatus, SessionSummary } from '@deskpilot/protocol';
+import type {
+  ProviderId,
+  ProviderModelOption,
+  ProviderStatus,
+  SessionSummary,
+} from '@deskpilot/protocol';
 import type { GroupMode } from '../lib/preferences';
 import type { ConnectionPhase } from '../lib/wsClient';
 
@@ -23,6 +30,7 @@ interface SessionListProps {
   hostName: string;
   defaultCwd: string;
   phase: ConnectionPhase;
+  latencyMs?: number | null;
   providers: ProviderStatus[];
   sessions: SessionSummary[];
   activeKey: string | null;
@@ -35,6 +43,8 @@ interface SessionListProps {
     cwd: string,
     prompt?: string,
     remoteHost?: string,
+    model?: string,
+    reasoningEffort?: string,
   ) => void;
   onOpenSettings: () => void;
 }
@@ -61,7 +71,7 @@ export function providerBadgeLabel(provider: ProviderId): string {
     case 'codex':
       return 'Codex';
     case 'claude':
-      return 'Claude';
+      return 'Claude Code';
     case 'gemini':
       return 'Gemini';
     case 'demo':
@@ -69,19 +79,63 @@ export function providerBadgeLabel(provider: ProviderId): string {
   }
 }
 
-function shortProviderTabLabel(provider: ProviderId): string {
-  switch (provider) {
-    case 'antigravity':
-      return 'AGY';
-    case 'codex':
-      return 'Codex';
-    case 'claude':
-      return 'Claude';
-    case 'gemini':
-      return 'Gemini';
-    case 'demo':
-      return 'Demo';
+export function formatEffortLabel(effort?: string): string | undefined {
+  if (!effort) return undefined;
+  switch (effort.toLowerCase()) {
+    case 'low':
+      return 'Low';
+    case 'medium':
+      return 'Medium';
+    case 'high':
+      return 'High';
+    case 'xhigh':
+      return 'XHigh';
+    case 'max':
+      return 'Max';
+    case 'ultra':
+      return 'Ultra';
+    default:
+      return effort;
   }
+}
+
+export function formatModelMeta(
+  rawModel?: string,
+  rawEffort?: string,
+): { modelLabel?: string; effortLabel?: string } {
+  let model = rawModel?.trim();
+  let effort = rawEffort?.trim();
+  if (model && !effort) {
+    const m = model.match(/^(.+)-(low|medium|high|xhigh|max)$/i);
+    if (m) {
+      model = m[1];
+      effort = m[2];
+    }
+  }
+  let modelLabel: string | undefined;
+  if (model) {
+    const lower = model.toLowerCase();
+    if (lower === 'sonnet') modelLabel = 'Claude Sonnet';
+    else if (lower === 'opus') modelLabel = 'Claude Opus';
+    else if (lower === 'haiku') modelLabel = 'Claude Haiku';
+    else if (lower.startsWith('gpt-')) {
+      modelLabel = model
+        .replace(/^gpt-/i, 'GPT-')
+        .replace(/-([a-z])/g, (_, c: string) => `-${c.toUpperCase()}`);
+    } else if (lower.startsWith('gemini-') || lower.startsWith('claude-')) {
+      modelLabel = model
+        .split('-')
+        .map((seg) => (seg.match(/^[a-z]/) ? seg[0].toUpperCase() + seg.slice(1) : seg))
+        .join(' ')
+        .replace(/(\d)\s+(\d)/g, '$1.$2');
+    } else {
+      modelLabel = model;
+    }
+  }
+  return {
+    modelLabel,
+    effortLabel: formatEffortLabel(effort),
+  };
 }
 
 export function formatRelativeTime(ts: number): string {
@@ -163,6 +217,7 @@ export const SessionList: React.FC<SessionListProps> = ({
   hostName,
   defaultCwd,
   phase,
+  latencyMs,
   providers,
   sessions,
   activeKey,
@@ -175,18 +230,87 @@ export const SessionList: React.FC<SessionListProps> = ({
 }) => {
   const [filterProvider, setFilterProvider] = useState<ProviderId | 'all'>('all');
   const [search, setSearch] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
 
   const availableProviders = useMemo(
     () => providers.filter((p) => p.available),
     [providers],
   );
 
+  const hasAnySsh = useMemo(
+    () =>
+      providers.some((p) => Boolean(p.version && /SSH:/i.test(p.version))) ||
+      sessions.some((s) => Boolean(s.remoteHost)),
+    [providers, sessions],
+  );
+
   const [newProvider, setNewProvider] = useState<ProviderId>('antigravity');
   const [newCwd, setNewCwd] = useState(defaultCwd);
   const [newRemoteHost, setNewRemoteHost] = useState<string | undefined>(undefined);
+  const [newModel, setNewModel] = useState<string>('');
+  const [newEffort, setNewEffort] = useState<string>('');
   const [newPrompt, setNewPrompt] = useState('');
+
+  const selectedProviderModels = useMemo<ProviderModelOption[]>(() => {
+    const found = providers.find((p) => p.id === newProvider);
+    return found?.models || [];
+  }, [providers, newProvider]);
+
+  const selectedModelOption = useMemo<ProviderModelOption | undefined>(() => {
+    if (selectedProviderModels.length === 0) return undefined;
+    return (
+      selectedProviderModels.find((m) => m.id === newModel) ||
+      selectedProviderModels.find((m) => m.isDefault) ||
+      selectedProviderModels[0]
+    );
+  }, [selectedProviderModels, newModel]);
+
+  const syncDefaultsForProvider = (providerId: ProviderId) => {
+    const models = providers.find((p) => p.id === providerId)?.models || [];
+    const def = models.find((m) => m.isDefault) || models[0];
+    setNewModel(def?.id || '');
+    setNewEffort(def?.defaultEffort || '');
+  };
+
+  useEffect(() => {
+    if (!modeMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (modeMenuRef.current && !modeMenuRef.current.contains(e.target as Node)) {
+        setModeMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModeMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [modeMenuOpen]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
+  }, [searchOpen]);
 
   const openCreateModal = (
     presetCwd?: string,
@@ -210,9 +334,12 @@ export const SessionList: React.FC<SessionListProps> = ({
         'codex';
     }
     setNewProvider(preferred);
+    syncDefaultsForProvider(preferred);
     setNewCwd(presetCwd || defaultCwd);
     setNewRemoteHost(presetRemoteHost);
     setNewPrompt('');
+    setDrawerOpen(false);
+    setModeMenuOpen(false);
     setCreating(true);
   };
 
@@ -224,6 +351,8 @@ export const SessionList: React.FC<SessionListProps> = ({
       newCwd.trim() || defaultCwd,
       newPrompt.trim() || undefined,
       canUseRemote ? newRemoteHost : undefined,
+      newModel.trim() || undefined,
+      newEffort.trim() || undefined,
     );
     setCreating(false);
   };
@@ -237,26 +366,25 @@ export const SessionList: React.FC<SessionListProps> = ({
         s.title.toLowerCase().includes(q) ||
         s.cwd.toLowerCase().includes(q) ||
         (s.remoteHost || '').toLowerCase().includes(q) ||
-        s.provider.toLowerCase().includes(q)
+        s.provider.toLowerCase().includes(q) ||
+        providerBadgeLabel(s.provider).toLowerCase().includes(q)
       );
     });
   }, [sessions, filterProvider, search]);
 
-  // Quick-continue pinned items: active/waiting tasks first, else top 2 most recent
-  const quickContinueSessions = useMemo(() => {
-    if (search.trim() || groupMode !== 'project') return [];
-    const urgent = filteredSessions.filter(
-      (s) =>
-        s.status === 'waiting_approval' ||
-        s.status === 'waiting_input' ||
-        s.status === 'running',
-    );
-    if (urgent.length > 0) {
-      const rest = filteredSessions.filter((s) => !urgent.includes(s));
-      return [...urgent, ...rest].slice(0, Math.max(2, Math.min(urgent.length, 3)));
-    }
-    return filteredSessions.slice(0, 2);
-  }, [filteredSessions, search, groupMode]);
+  // Recent mode: all filtered sessions sorted by urgent status first, then updatedAt desc
+  const recentOrderedSessions = useMemo(() => {
+    const urgencyRank = (s: SessionSummary): number => {
+      if (s.status === 'waiting_approval' || s.status === 'waiting_input') return 2;
+      if (s.status === 'running') return 1;
+      return 0;
+    };
+    return [...filteredSessions].sort((a, b) => {
+      const rankDiff = urgencyRank(b) - urgencyRank(a);
+      if (rankDiff !== 0) return rankDiff;
+      return b.updatedAt - a.updatedAt;
+    });
+  }, [filteredSessions]);
 
   const projectGroups = useMemo<ProjectGroup[]>(() => {
     const map = new Map<string, ProjectGroup>();
@@ -319,17 +447,41 @@ export const SessionList: React.FC<SessionListProps> = ({
     }));
   };
 
-  const renderSessionCard = (session: SessionSummary, compact = false) => {
+  const activeChannelName = useMemo(() => {
+    if (filterProvider === 'all') return '全部会话';
+    const found = providers.find((p) => p.id === filterProvider);
+    return found?.displayName || providerBadgeLabel(filterProvider);
+  }, [filterProvider, providers]);
+
+  const activeChannelTotal = useMemo(() => {
+    if (filterProvider === 'all') return sessions.length;
+    return sessions.filter((s) => s.provider === filterProvider).length;
+  }, [filterProvider, sessions]);
+
+  const headerSubtitle = useMemo(() => {
+    if (phase === 'connecting') return '正在连接...';
+    if (phase !== 'connected') return '未连接';
+    if (groupMode === 'project') {
+      return `按项目分组 · ${projectGroups.length} 个项目`;
+    }
+    return '按最后活跃时间排序';
+  }, [phase, groupMode, projectGroups.length]);
+
+  const renderSessionCard = (session: SessionSummary, inGroup = false) => {
     const key = `${session.provider}:${session.id}`;
     const isSelected = key === activeKey;
+    const isRunning = session.status === 'running';
     const isUrgent =
       session.status === 'waiting_approval' || session.status === 'waiting_input';
+    const { modelLabel, effortLabel } = formatModelMeta(session.model, session.reasoningEffort);
 
     return (
       <button
         key={key}
         type="button"
-        className={`session-item ${isSelected ? 'selected' : ''} ${isUrgent ? 'urgent' : ''}`}
+        className={`session-item ${isSelected ? 'selected' : ''} ${isRunning ? 'running' : ''} ${
+          isUrgent ? 'urgent' : ''
+        }`}
         onClick={() => onSelectSession(session)}
       >
         <div className="session-item-top">
@@ -338,7 +490,7 @@ export const SessionList: React.FC<SessionListProps> = ({
               {providerBadgeLabel(session.provider)}
             </span>
             {session.remoteHost && <span className="ssh-badge">SSH</span>}
-            {compact && (
+            {!inGroup && (
               <span className="session-project-inline">{folderBasename(session.cwd)}</span>
             )}
           </div>
@@ -346,7 +498,16 @@ export const SessionList: React.FC<SessionListProps> = ({
             <span className="session-time">{formatRelativeTime(session.updatedAt)}</span>
           ) : (
             <span className={`status-chip status-${session.status}`}>
-              {session.status === 'running' && '运行中'}
+              {session.status === 'running' && (
+                <>
+                  <span className="running-wave" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span>处理中</span>
+                </>
+              )}
               {session.status === 'waiting_approval' && (
                 <>
                   <ShieldAlert size={11} /> 等你审批
@@ -358,137 +519,167 @@ export const SessionList: React.FC<SessionListProps> = ({
           )}
         </div>
         <div className="session-title">{session.title}</div>
-        {!compact && (
-          <div className="session-item-bottom">
-            <span className="session-cwd">
-              <Folder size={12} />
-              {folderBasename(session.cwd)}
-            </span>
-            <span className="session-time">{formatRelativeTime(session.updatedAt)}</span>
+        {(modelLabel || effortLabel) && (
+          <div className="session-model-row">
+            <Cpu size={11} />
+            {modelLabel && <span className="model-chip">{modelLabel}</span>}
+            {effortLabel && <span className="effort-chip">{effortLabel}</span>}
           </div>
         )}
       </button>
     );
   };
 
-  const tabCount = 1 + providers.length;
-
   return (
     <aside className="sidebar">
-      <header className="sidebar-header">
-        <div className="host-identity">
-          <span className={`conn-dot ${phase}`} />
-          <div className="host-identity-text">
-            <strong>DeskPilot</strong>
-            <span>
-              {phase === 'connected'
-                ? `${hostName || '本机'} · ${availableProviders.length} 个 Agent 在线`
-                : phase === 'connecting'
-                  ? '正在连接...'
-                  : '未连接'}
-            </span>
-          </div>
-        </div>
-        <div className="header-actions">
-          <button
-            type="button"
-            className="btn-new-compact"
-            onClick={() => openCreateModal()}
-            disabled={availableProviders.length === 0}
-            title="新建会话"
-          >
-            <Plus size={14} />
-            <span>新建</span>
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onRefresh}
-            title="刷新会话列表"
-            aria-label="刷新会话列表"
-          >
-            <RefreshCw size={16} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onOpenSettings}
-            title="设置与连接"
-            aria-label="设置与连接"
-          >
-            <Settings size={16} />
-          </button>
-        </div>
-      </header>
-
-      <div
-        className="provider-tabs-grid"
-        style={{ gridTemplateColumns: `repeat(${Math.min(tabCount, 5)}, minmax(0, 1fr))` }}
-      >
-        <button
-          type="button"
-          className={`provider-tab ${filterProvider === 'all' ? 'active' : ''}`}
-          onClick={() => setFilterProvider('all')}
-        >
-          <span>全部</span>
-          <em>{sessions.length}</em>
-        </button>
-        {providers.map((p) => {
-          const count = sessions.filter((s) => s.provider === p.id).length;
-          return (
+      <header className="sidebar-header compact-bar">
+        {searchOpen ? (
+          <div className="header-search-row">
+            <div className="search-box compact">
+              <Search size={14} />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setSearch('');
+                    setSearchOpen(false);
+                  }
+                }}
+                placeholder="搜索项目、主机或会话..."
+              />
+              {search && (
+                <button
+                  type="button"
+                  className="clear-search"
+                  onClick={() => {
+                    setSearch('');
+                    searchInputRef.current?.focus();
+                  }}
+                  aria-label="清空搜索"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
             <button
-              key={p.id}
               type="button"
-              className={`provider-tab ${filterProvider === p.id ? 'active' : ''} ${
-                !p.available ? 'offline' : ''
-              }`}
-              onClick={() => setFilterProvider(p.id)}
-              title={p.reason || p.version || p.displayName}
+              className="header-search-cancel"
+              onClick={() => {
+                setSearch('');
+                setSearchOpen(false);
+              }}
             >
-              <span>{shortProviderTabLabel(p.id)}</span>
-              {p.available && <em>{count}</em>}
+              取消
             </button>
-          );
-        })}
-      </div>
+          </div>
+        ) : (
+          <>
+            <div className="header-left-cluster">
+              <button
+                type="button"
+                className="drawer-trigger-btn"
+                onClick={() => {
+                  setModeMenuOpen(false);
+                  setDrawerOpen(true);
+                }}
+                title="打开导航侧边栏"
+                aria-label="打开导航侧边栏"
+              >
+                <Menu size={17} />
+                <span className={`conn-dot drawer-trigger-dot ${phase}`} />
+              </button>
+              <button
+                type="button"
+                className="header-channel-btn"
+                onClick={() => {
+                  setModeMenuOpen(false);
+                  setDrawerOpen(true);
+                }}
+                title="切换 Agent 渠道或查看主机状态"
+              >
+                <div className="header-channel-title-row">
+                  <strong>{activeChannelName}</strong>
+                  <span className="header-channel-count">
+                    {search.trim() ? filteredSessions.length : activeChannelTotal}
+                  </span>
+                </div>
+                <span className="header-channel-sub">{headerSubtitle}</span>
+              </button>
+            </div>
 
-      <div className="list-controls-row">
-        <div className="search-box compact">
-          <Search size={14} />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索项目或会话..."
-          />
-          {search && (
-            <button type="button" className="clear-search" onClick={() => setSearch('')}>
-              <X size={14} />
-            </button>
-          )}
-        </div>
+            <div className="header-actions">
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => {
+                  setModeMenuOpen(false);
+                  setSearchOpen(true);
+                }}
+                title="搜索项目或会话"
+                aria-label="搜索项目或会话"
+              >
+                <Search size={16} />
+              </button>
 
-        <div className="group-toggle" role="tablist" aria-label="列表视图模式">
-          <button
-            type="button"
-            className={`group-toggle-btn ${groupMode === 'project' ? 'active' : ''}`}
-            onClick={() => onChangeGroupMode('project')}
-            title="按项目目录分组"
-          >
-            <FolderKanban size={13} />
-            <span>项目</span>
-          </button>
-          <button
-            type="button"
-            className={`group-toggle-btn ${groupMode === 'recent' ? 'active' : ''}`}
-            onClick={() => onChangeGroupMode('recent')}
-            title="按最近活跃时间排序"
-          >
-            <Clock size={13} />
-            <span>时间</span>
-          </button>
-        </div>
-      </div>
+              <div className="mode-menu-anchor" ref={modeMenuRef}>
+                <button
+                  type="button"
+                  className={`mode-trigger-btn ${modeMenuOpen ? 'open' : ''}`}
+                  onClick={() => setModeMenuOpen((v) => !v)}
+                  title="切换展示模式"
+                  aria-haspopup="menu"
+                  aria-expanded={modeMenuOpen}
+                >
+                  {groupMode === 'project' ? <FolderKanban size={14} /> : <Clock size={14} />}
+                  <span>{groupMode === 'project' ? '项目' : '最近'}</span>
+                  <ChevronDown size={13} className="mode-trigger-caret" />
+                </button>
+
+                {modeMenuOpen && (
+                  <div className="mode-popover" role="menu" aria-label="展示模式单选">
+                    <div className="mode-popover-header">展示模式（单选）</div>
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={groupMode === 'recent'}
+                      className={`mode-popover-item ${groupMode === 'recent' ? 'active' : ''}`}
+                      onClick={() => {
+                        onChangeGroupMode('recent');
+                        setModeMenuOpen(false);
+                      }}
+                    >
+                      <span className={`mode-radio-dot ${groupMode === 'recent' ? 'checked' : ''}`} />
+                      <div className="mode-popover-text">
+                        <strong>最近会话</strong>
+                        <span>按最后活跃时间倒序展示全部</span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={groupMode === 'project'}
+                      className={`mode-popover-item ${groupMode === 'project' ? 'active' : ''}`}
+                      onClick={() => {
+                        onChangeGroupMode('project');
+                        setModeMenuOpen(false);
+                      }}
+                    >
+                      <span className={`mode-radio-dot ${groupMode === 'project' ? 'checked' : ''}`} />
+                      <div className="mode-popover-text">
+                        <strong>项目分组</strong>
+                        <span>按本地与 SSH 目录聚合展示</span>
+                      </div>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </header>
 
       <div className="session-scroll">
         {filteredSessions.length === 0 ? (
@@ -498,114 +689,231 @@ export const SessionList: React.FC<SessionListProps> = ({
               {filterProvider !== 'all' &&
               !providers.find((p) => p.id === filterProvider)?.available
                 ? providers.find((p) => p.id === filterProvider)?.reason || '该 Agent 未安装'
-                : '暂无会话，点击右上角「+ 新建」开始一个远程任务'}
+                : search.trim()
+                  ? '没有匹配当前关键词的项目或会话'
+                  : '暂无会话，点击左上角菜单中的「新建远程 Agent 会话」开始任务'}
             </p>
           </div>
         ) : groupMode === 'recent' ? (
           <div className="quick-continue-list">
-            {filteredSessions.map((session) => renderSessionCard(session, false))}
+            {recentOrderedSessions.map((session) => renderSessionCard(session, false))}
           </div>
         ) : (
-          <>
-            {quickContinueSessions.length > 0 && (
-              <div className="home-section">
-                <div className="home-section-label">最近继续 · 一键直达</div>
-                <div className="quick-continue-list">
-                  {quickContinueSessions.map((s) => renderSessionCard(s, true))}
-                </div>
-              </div>
-            )}
-
-            <div className="home-section">
-              <div className="home-section-label">
-                按项目分组（{projectGroups.length} 个项目）
-              </div>
-              <div className="project-groups-list">
-                {projectGroups.map((group) => {
-                  const expanded = isGroupExpanded(group);
-                  return (
-                    <div key={group.key} className="project-group">
-                      <div className="project-group-header">
+          <div className="project-groups-list">
+            {projectGroups.map((group) => {
+                const expanded = isGroupExpanded(group);
+                return (
+                  <div key={group.key} className="project-group">
+                    <div className="project-group-header">
+                      <button
+                        type="button"
+                        className="project-group-toggle"
+                        onClick={() => toggleGroup(group)}
+                      >
+                        <span className="project-chevron">
+                          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        </span>
+                        <span className="project-folder-icon">
+                          {expanded ? <FolderOpen size={15} /> : <Folder size={15} />}
+                        </span>
+                        <div className="project-group-info">
+                          <div className="project-group-title-row">
+                            <strong>{group.name}</strong>
+                            {group.tag && <span className="project-tag">{group.tag}</span>}
+                            <span className="project-count">{group.sessions.length}</span>
+                            {group.hasWaiting && (
+                              <span className="group-dot waiting" title="待确认" />
+                            )}
+                            {group.hasRunning && (
+                              <span className="group-running-pill" title="组内有任务正在处理">
+                                <span className="running-wave" aria-hidden="true">
+                                  <i />
+                                  <i />
+                                  <i />
+                                </span>
+                                <span>处理中</span>
+                              </span>
+                            )}
+                          </div>
+                          <div className="project-preview-row">
+                            <span className="project-preview-text">
+                              {group.latestSession.title}
+                            </span>
+                            <span className="project-preview-time">
+                              {formatRelativeTime(group.latestUpdatedAt)}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                      {!group.isVirtual && (
                         <button
                           type="button"
-                          className="project-group-toggle"
-                          onClick={() => toggleGroup(group)}
+                          className="project-add-btn"
+                          onClick={() =>
+                            openCreateModal(
+                              group.fullPath,
+                              group.remoteHost,
+                              group.latestSession.provider,
+                            )
+                          }
+                          title={`在 ${group.name} 中新建会话`}
+                          aria-label={`在 ${group.name} 中新建会话`}
                         >
-                          <span className="project-chevron">
-                            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                          </span>
-                          <span className="project-folder-icon">
-                            {expanded ? <FolderOpen size={15} /> : <Folder size={15} />}
-                          </span>
-                          <div className="project-group-info">
-                            <div className="project-group-title-row">
-                              <strong>{group.name}</strong>
-                              {group.tag && <span className="project-tag">{group.tag}</span>}
-                              <span className="project-count">{group.sessions.length}</span>
-                              {group.hasWaiting && (
-                                <span className="group-dot waiting" title="待确认" />
-                              )}
-                              {group.hasRunning && (
-                                <span className="group-dot running" title="运行中" />
-                              )}
-                              <span className="project-provider-dots">
-                                {group.providers.map((pid) => (
-                                  <span
-                                    key={pid}
-                                    className={`p-dot p-dot-${pid}`}
-                                    title={providerBadgeLabel(pid)}
-                                  />
-                                ))}
-                              </span>
-                            </div>
-                            <div className="project-preview-row">
-                              <span className="project-preview-text">
-                                {group.latestSession.title}
-                              </span>
-                              <span className="project-preview-time">
-                                {formatRelativeTime(group.latestUpdatedAt)}
-                              </span>
-                            </div>
-                          </div>
+                          <Plus size={14} />
                         </button>
-                        {!group.isVirtual && (
-                          <button
-                            type="button"
-                            className="project-add-btn"
-                            onClick={() =>
-                              openCreateModal(
-                                group.fullPath,
-                                group.remoteHost,
-                                group.latestSession.provider,
-                              )
-                            }
-                            title={`在 ${group.name} 中新建会话`}
-                            aria-label={`在 ${group.name} 中新建会话`}
-                          >
-                            <Plus size={14} />
-                          </button>
-                        )}
-                      </div>
-
-                      {expanded && (
-                        <div className="project-group-body">
-                          {!group.isVirtual && (
-                            <div className="project-expanded-path">
-                              {group.remoteHost
-                                ? `SSH (${group.remoteHost}) · ${group.fullPath}`
-                                : group.fullPath}
-                            </div>
-                          )}
-                          {group.sessions.map((session) => renderSessionCard(session, true))}
-                        </div>
                       )}
                     </div>
-                  );
-                })}
+
+                    {expanded && (
+                      <div className="project-group-body">
+                        {!group.isVirtual && (
+                          <div className="project-expanded-path">
+                            {group.remoteHost
+                              ? `SSH (${group.remoteHost}) · ${group.fullPath}`
+                              : group.fullPath}
+                          </div>
+                        )}
+                        {group.sessions.map((session) => renderSessionCard(session, true))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+        )}
+      </div>
+
+      {/* Collapsible Left Navigation Drawer */}
+      <div className={`nav-drawer-root ${drawerOpen ? 'open' : ''}`} aria-hidden={!drawerOpen}>
+        <div className="nav-drawer-backdrop" onClick={() => setDrawerOpen(false)} />
+        <div className="nav-drawer-panel" role="dialog" aria-label="DeskPilot 导航侧边栏">
+          <div className="nav-drawer-brand">
+            <div className="nav-drawer-brand-left">
+              <span className="nav-drawer-logo">DP</span>
+              <strong>DeskPilot</strong>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setDrawerOpen(false)}
+              aria-label="关闭侧边栏"
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <div className="nav-drawer-section">
+            <div className="drawer-host-card">
+              <div className="drawer-host-top">
+                <div className="drawer-host-name">
+                  <span className={`conn-dot ${phase}`} />
+                  <strong>{hostName || '本机电脑'}</strong>
+                </div>
+                <span className={`drawer-host-pill ${phase}`}>
+                  {phase === 'connected'
+                    ? '在线'
+                    : phase === 'connecting'
+                      ? '连接中'
+                      : '离线'}
+                </span>
+              </div>
+              <div className="drawer-host-meta">
+                <span>
+                  {availableProviders.length} 个 Agent 在线{hasAnySsh ? ' · 含 SSH' : ''}
+                </span>
+                {typeof latencyMs === 'number' && (
+                  <span className="drawer-host-rtt">{latencyMs}ms</span>
+                )}
+              </div>
+              <div className="drawer-host-actions">
+                <button
+                  type="button"
+                  className="drawer-host-btn"
+                  onClick={() => {
+                    onRefresh();
+                    setDrawerOpen(false);
+                  }}
+                >
+                  <RefreshCw size={13} />
+                  <span>刷新列表</span>
+                </button>
+                <button
+                  type="button"
+                  className="drawer-host-btn"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    onOpenSettings();
+                  }}
+                >
+                  <Settings size={13} />
+                  <span>连接与设置</span>
+                </button>
               </div>
             </div>
-          </>
-        )}
+          </div>
+
+          <div className="nav-drawer-channels">
+            <div className="nav-drawer-label">Agent 渠道</div>
+            <button
+              type="button"
+              className={`drawer-channel-item ${filterProvider === 'all' ? 'active' : ''}`}
+              onClick={() => {
+                setFilterProvider('all');
+                setDrawerOpen(false);
+              }}
+            >
+              <span className="drawer-channel-left">
+                <span className="p-dot p-dot-all" />
+                <span className="drawer-channel-name">全部会话</span>
+              </span>
+              <span className="drawer-channel-badge">{sessions.length}</span>
+            </button>
+
+            {providers.map((p) => {
+              const count = sessions.filter((s) => s.provider === p.id).length;
+              const isActive = filterProvider === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`drawer-channel-item ${isActive ? 'active' : ''} ${
+                    !p.available ? 'offline' : ''
+                  }`}
+                  onClick={() => {
+                    setFilterProvider(p.id);
+                    setDrawerOpen(false);
+                  }}
+                  title={p.reason || p.version || p.displayName}
+                >
+                  <span className="drawer-channel-left">
+                    <span className={`p-dot p-dot-${p.id}`} />
+                    <span className="drawer-channel-name-wrap">
+                      <span className="drawer-channel-name">{p.displayName}</span>
+                      {p.version && /SSH:/i.test(p.version) && (
+                        <span className="drawer-channel-sub">含 SSH 远端</span>
+                      )}
+                    </span>
+                  </span>
+                  <span className="drawer-channel-badge">
+                    {p.available ? count : '未装'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="nav-drawer-footer">
+            <button
+              type="button"
+              className="drawer-primary-btn"
+              onClick={() => openCreateModal()}
+              disabled={availableProviders.length === 0}
+            >
+              <Plus size={15} />
+              <span>新建远程 Agent 会话</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       {creating && (
@@ -628,7 +936,10 @@ export const SessionList: React.FC<SessionListProps> = ({
                       key={p.id}
                       type="button"
                       className={`radio-card ${newProvider === p.id ? 'active' : ''}`}
-                      onClick={() => setNewProvider(p.id)}
+                      onClick={() => {
+                        setNewProvider(p.id);
+                        syncDefaultsForProvider(p.id);
+                      }}
                     >
                       <strong>{p.displayName}</strong>
                       <span>{p.version || '就绪'}</span>
@@ -636,6 +947,64 @@ export const SessionList: React.FC<SessionListProps> = ({
                   ))}
                 </div>
               </label>
+
+              {selectedProviderModels.length > 0 && (
+                <div className="modal-model-grid">
+                  <label>
+                    <span>模型（Model）</span>
+                    <select
+                      className="modal-select"
+                      value={newModel}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setNewModel(nextId);
+                        const opt = selectedProviderModels.find((m) => m.id === nextId);
+                        if (opt?.supportedEfforts?.length) {
+                          if (!opt.supportedEfforts.includes(newEffort)) {
+                            setNewEffort(opt.defaultEffort || opt.supportedEfforts[0] || '');
+                          }
+                        } else {
+                          setNewEffort('');
+                        }
+                      }}
+                    >
+                      <option value="">默认模型</option>
+                      {selectedProviderModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.displayName}
+                          {m.isDefault ? '（默认）' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {selectedModelOption?.supportedEfforts &&
+                    selectedModelOption.supportedEfforts.length > 0 && (
+                      <label>
+                        <span>推理等级（Reasoning Effort）</span>
+                        <div className="effort-pills-row">
+                          <button
+                            type="button"
+                            className={`effort-pill-btn ${newEffort === '' ? 'active' : ''}`}
+                            onClick={() => setNewEffort('')}
+                          >
+                            默认
+                          </button>
+                          {selectedModelOption.supportedEfforts.map((ef) => (
+                            <button
+                              key={ef}
+                              type="button"
+                              className={`effort-pill-btn ${newEffort === ef ? 'active' : ''}`}
+                              onClick={() => setNewEffort(ef)}
+                            >
+                              {formatEffortLabel(ef)}
+                            </button>
+                          ))}
+                        </div>
+                      </label>
+                    )}
+                </div>
+              )}
 
               <label>
                 <span>

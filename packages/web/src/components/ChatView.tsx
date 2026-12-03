@@ -6,7 +6,7 @@ import {
   ChevronRight,
   Folder,
   Layers,
-  Square,
+  SlidersHorizontal,
   Terminal,
   Wrench,
 } from 'lucide-react';
@@ -19,7 +19,7 @@ import type {
 import { MarkdownContent } from '../lib/markdown';
 import type { UserPreferences } from '../lib/preferences';
 import { ApprovalCard } from './ApprovalCard';
-import { providerBadgeLabel } from './SessionList';
+import { formatModelMeta, providerBadgeLabel } from './SessionList';
 import { VoiceComposer } from './VoiceComposer';
 
 interface ChatViewProps {
@@ -176,6 +176,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const prevSessionIdRef = useRef<string | null>(null);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const optionsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!optionsOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (optionsMenuRef.current && !optionsMenuRef.current.contains(e.target as Node)) {
+        setOptionsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOptionsOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [optionsOpen]);
 
   // Coalesce consecutive reasoning + tool items into sleek collapsible groups
   const entries = useMemo<RenderEntry[]>(() => {
@@ -233,44 +253,133 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }, [messages.length, messages[messages.length - 1]?.content, pendingInteractions.length]);
 
   const isRunning = session.status === 'running';
+  const { modelLabel, effortLabel } = formatModelMeta(session.model, session.reasoningEffort);
 
   return (
     <section className="chat-pane">
-      <header className="chat-header">
-        <button type="button" className="icon-btn mobile-only" onClick={onBack} aria-label="返回列表">
-          <ArrowLeft size={19} />
-        </button>
+      <header className="chat-header chat-header-stacked">
+        <div className="chat-header-top">
+          <button
+            type="button"
+            className="icon-btn mobile-only"
+            onClick={onBack}
+            aria-label="返回列表"
+          >
+            <ArrowLeft size={19} />
+          </button>
 
-        <div className="chat-header-meta">
-          <div className="chat-title-row">
-            <span className={`provider-tag provider-${session.provider}`}>
-              {providerBadgeLabel(session.provider)}
-            </span>
-            {session.remoteHost && <span className="ssh-badge">SSH</span>}
-            <h2>{session.title}</h2>
-          </div>
-          <div className="chat-sub-row">
-            <Folder size={12} />
-            <span>
-              {session.remoteHost ? `${session.remoteHost} · ${session.cwd}` : session.cwd}
-            </span>
-          </div>
-        </div>
+          <h2 className="chat-header-title" title={session.title}>
+            {session.title}
+          </h2>
 
-        <div className="chat-header-right">
-          {isRunning ? (
-            <button type="button" className="btn-stop-header" onClick={onCancelTurn}>
-              <Square size={12} fill="currentColor" />
-              <span>停止</span>
-            </button>
-          ) : (
+          <div className="chat-header-right">
             <span className={`status-chip status-${session.status}`}>
+              {session.status === 'running' && (
+                <>
+                  <span className="running-wave" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span>处理中</span>
+                </>
+              )}
               {session.status === 'waiting_approval' && '等你审批'}
               {session.status === 'waiting_input' && '等你回答'}
               {session.status === 'error' && '出错'}
               {session.status === 'idle' && '空闲'}
             </span>
+            <div className="chat-options-anchor" ref={optionsMenuRef}>
+              <button
+                type="button"
+                className={`icon-btn ${optionsOpen ? 'active-subtle' : ''}`}
+                onClick={() => setOptionsOpen((v) => !v)}
+                title="语音与显示开关"
+                aria-label="语音与显示开关"
+                aria-expanded={optionsOpen}
+              >
+                <SlidersHorizontal size={15} />
+              </button>
+              {optionsOpen && (
+                <div className="chat-options-popover" role="dialog" aria-label="语音与显示开关">
+                  <div className="mode-popover-header">快捷开关</div>
+                  <div className="pref-row compact-pref-row">
+                    <div className="pref-copy">
+                      <strong>说完自动发送</strong>
+                      <span>关闭时先填入输入框预览</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.voiceMode === 'direct'}
+                      className={`toggle-switch ${prefs.voiceMode === 'direct' ? 'on' : ''}`}
+                      onClick={() =>
+                        onUpdatePrefs({
+                          voiceMode: prefs.voiceMode === 'direct' ? 'preview' : 'direct',
+                        })
+                      }
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  <div className="pref-row compact-pref-row">
+                    <div className="pref-copy">
+                      <strong>口令控制</strong>
+                      <span>支持“停止任务 / 新建会话 / 切换到…”</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.voiceCommandRouting}
+                      className={`toggle-switch ${prefs.voiceCommandRouting ? 'on' : ''}`}
+                      onClick={() =>
+                        onUpdatePrefs({ voiceCommandRouting: !prefs.voiceCommandRouting })
+                      }
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  <div className="pref-row compact-pref-row">
+                    <div className="pref-copy">
+                      <strong>默认展开步骤</strong>
+                      <span>显示思考与工具调用详情</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.autoExpandSteps}
+                      className={`toggle-switch ${prefs.autoExpandSteps ? 'on' : ''}`}
+                      onClick={() =>
+                        onUpdatePrefs({ autoExpandSteps: !prefs.autoExpandSteps })
+                      }
+                    >
+                      <span />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="chat-header-meta-strip">
+          <span className={`provider-tag provider-${session.provider}`}>
+            {providerBadgeLabel(session.provider)}
+          </span>
+          {session.remoteHost && <span className="ssh-badge">SSH</span>}
+          {(modelLabel || effortLabel) && (
+            <span className="chat-model-badge">
+              {modelLabel}
+              {modelLabel && effortLabel ? ' · ' : ''}
+              {effortLabel}
+            </span>
           )}
+          <span className="chat-header-cwd" title={session.cwd}>
+            <Folder size={12} />
+            <span>
+              {session.remoteHost ? `${session.remoteHost} · ${session.cwd}` : session.cwd}
+            </span>
+          </span>
         </div>
       </header>
 
@@ -314,6 +423,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
             );
           })
         )}
+
+        {isRunning &&
+          pendingInteractions.length === 0 &&
+          !messages[messages.length - 1]?.streaming &&
+          (messages.length === 0 || messages[messages.length - 1]?.role === 'user') && (
+            <div className="thinking-indicator" aria-live="polite">
+              <span className="thinking-dots">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span>{providerBadgeLabel(session.provider)} 正在思考...</span>
+            </div>
+          )}
 
         {pendingInteractions.map((interaction) => (
           <ApprovalCard

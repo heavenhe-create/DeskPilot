@@ -51,6 +51,7 @@ export interface AgentAdapter {
     remoteHost?: string;
     prompt?: string;
     model?: string;
+    reasoningEffort?: string;
   }): Promise<SessionSummary>;
   sendPrompt(sessionId: string, prompt: string, options?: { cwd?: string }): Promise<void>;
   cancelTurn(sessionId: string): Promise<void>;
