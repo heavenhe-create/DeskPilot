@@ -127,6 +127,57 @@ deskpilot --demo
   1. 在电脑和手机上安装并登录同一个 [Tailscale](https://tailscale.com/) 账号。
   2. 电脑上运行 `deskpilot --tailscale`，手机扫码一次即可长期复用。
 
+## 工作原理
+
+```text
+手机浏览器（PWA）
+  │  HTTPS / WSS（携带本机访问 Token）
+  ▼
+各自独立的网络通道（免费随机临时隧道 / 个人域名隧道 / Tailscale / 局域网）
+  │  无需公网 IP，无需中心中转服务器
+  ▼
+你电脑上的 DeskPilot Bridge（127.0.0.1:3890）
+  │  本机直接调用或经免密 SSH 桥接
+  ▼
+Antigravity (`agy`) / Codex (`codex`) / Claude Code (`claude`)
+```
+
+## 常见问题（FAQ）
+
+<details>
+<summary><strong>1. 不同 Agent 在电脑端与手机端的上下文是完全同步的吗？</strong></summary>
+
+- **Codex**：**100% 双向同步**（共用 `codex app-server` 线程，电脑与手机交替发消息完全互通）。
+- **Claude Code**：**100% 双向同步**（共用 `~/.claude/projects/*.jsonl`，`--resume` 直接续写同一会话）。
+- **Antigravity（手机/CLI 新建的会话）**：**完全一致**（全程运行在 `agy` CLI 会话库中，电脑终端可用 `agy --resume <id>` 接续）。
+- **Antigravity（桌面端新建的会话）**：由于 Antigravity 桌面端与 `agy` CLI 存储目录相互隔离，DeskPilot 可实时同步查看桌面端进度；若从手机向桌面端会话追问，将由 `agy` CLI 携带最近上下文接力执行（代码修改落在同一工作目录，但手机追问记录不会反向写入桌面端窗口）。
+
+</details>
+
+<details>
+<summary><strong>2. 为什么默认输入框里没有 🎤 麦克风按钮？如何开启？</strong></summary>
+
+- 浏览器自带的 Web Speech API 在部分机型（如部分 Android 国产 ROM）缺少系统语音服务会报错，因此默认隐藏应用内 🎤 按钮，**推荐直接使用手机系统输入法自带语音**（全机型稳定，技术术语识别更准）。
+- 如需应用内一键录音转写与「停止任务 / 新建会话 / 切换会话」语音口令控制，在启动 `deskpilot` 的终端设置 `OPENAI_API_KEY` 或 `GEMINI_API_KEY` 后，手机输入框会自动显示 🎤 按钮并走电脑端云转写。
+
+</details>
+
+<details>
+<summary><strong>3. 手机发送的图片和文件存放在哪里？会污染 Git 仓库吗？</strong></summary>
+
+- 本地会话统一保存在 `~/.deskpilot/uploads/<sessionId>/`，SSH 会话保存在远端主机的 `$HOME/.deskpilot/uploads/<sessionId>/`，**不写入项目目录，不会污染 `git status`**。
+- 单条消息最多 5 个附件（视觉图片 `PNG / JPG / WebP / GIF ≤ 10 MB`，普通文件 `≤ 20 MB`）。
+
+</details>
+
+<details>
+<summary><strong>4. 不同用户安装后，会访问到同一个域名吗？</strong></summary>
+
+- **不会**。DeskPilot 是纯本地自托管工具，没有公共中心服务器。
+- 默认 `deskpilot --tunnel` 会为每位用户现场分配独立的随机临时 HTTPS 域名；使用 `deskpilot setup-tunnel` 时则绑定到用户自己名下的个人域名，彼此完全隔离。
+
+</details>
+
 ## 项目结构
 
 ```text
