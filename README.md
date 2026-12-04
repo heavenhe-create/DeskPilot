@@ -14,7 +14,7 @@
     <td align="center" width="50%">
       <img src="https://raw.githubusercontent.com/junnova/DeskPilot/main/docs/screenshots/chat-view.png" alt="DeskPilot 对话与审批" width="320" />
       <br />
-      <sub>移动端实时流式对话、命令审批卡片与语音输入</sub>
+      <sub>移动端实时流式对话、图文附件与远程命令审批</sub>
     </td>
   </tr>
 </table>
