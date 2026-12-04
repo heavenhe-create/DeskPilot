@@ -17,7 +17,7 @@ import { SessionList } from './components/SessionList';
 import { ExitConfirmation } from './components/ExitConfirmation';
 import { SettingsModal } from './components/SettingsModal';
 import { fireBrowserNotification } from './lib/notifications';
-import { installExitGuard } from './lib/exitGuard';
+import { hasConnectionPage, installExitGuard } from './lib/exitGuard';
 import {
   loadPreferences,
   savePreferences,
@@ -541,11 +541,11 @@ export const App: React.FC = () => {
   }, [sessions, activeSessionKey]);
 
   const navigationRef = useRef({
-    connected: false, inChat: false, settingsOpen: false, confirmationOpen: false,
+    hasConnection: false, inChat: false, settingsOpen: false, confirmationOpen: false,
   });
-  const showingApp = Boolean(activeHost) && phase !== 'unauthorized';
+  const showingApp = hasConnectionPage(Boolean(activeHost), phase);
   navigationRef.current = {
-    connected: showingApp && phase === 'connected',
+    hasConnection: showingApp,
     inChat: showingApp && Boolean(activeSession),
     settingsOpen: showingApp && settingsOpen,
     confirmationOpen: showingApp && exitConfirmationOpen,

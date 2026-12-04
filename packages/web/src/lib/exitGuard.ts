@@ -1,18 +1,23 @@
 const GUARD_KEY = '__deskpilotExitGuard';
 
 export interface NavigationState {
-  connected: boolean;
+  hasConnection: boolean;
   inChat: boolean;
   settingsOpen: boolean;
   confirmationOpen: boolean;
 }
+// Protect a selected host during initial connection and automatic reconnect too.
+export function hasConnectionPage(hasHost: boolean, phase: string): boolean {
+  return hasHost && phase !== 'unauthorized';
+}
+
 export type BackAction = 'cancel-confirmation' | 'close-settings' | 'show-list' | 'confirm-exit';
 
 export function backAction(state: NavigationState): BackAction | null {
   if (state.confirmationOpen) return 'cancel-confirmation';
   if (state.settingsOpen) return 'close-settings';
   if (state.inChat) return 'show-list';
-  return state.connected ? 'confirm-exit' : null;
+  return state.hasConnection ? 'confirm-exit' : null;
 }
 
 function plainState(value: unknown): Record<string, unknown> {
@@ -32,6 +37,14 @@ export function installExitGuard(
   onBack: (action: BackAction) => void,
 ) {
   let removingEntry = false;
+  // Browser Back can skip entries created before any user activation. Arm on a
+  // real pointer/key interaction instead; opening a chat is not required.
+  let activated = win.navigator?.userActivation?.hasBeenActive ?? false;
+  const onInteraction = (event: Event) => {
+    if (!event.isTrusted) return;
+    activated = true;
+    sync();
+  };
   const marked = () => plainState(win.history.state)[GUARD_KEY] === true;
   const enabled = () => backAction(getState()) !== null;
   const ensureGuard = () => {
@@ -41,7 +54,9 @@ export function installExitGuard(
   };
   const sync = () => {
     if (removingEntry) return;
-    if (enabled()) ensureGuard();
+    if (enabled()) {
+      if (activated || win.navigator?.userActivation?.hasBeenActive) ensureGuard();
+    }
     else if (marked()) {
       // Consume only our own extra entry; even a standalone PWA has its base entry.
       removingEntry = true;
@@ -64,12 +79,16 @@ export function installExitGuard(
   };
   win.addEventListener('popstate', onPopState);
   win.addEventListener('pageshow', sync);
+  win.addEventListener('pointerup', onInteraction);
+  win.addEventListener('keydown', onInteraction);
   sync();
   return {
     sync,
     dispose() {
       win.removeEventListener('popstate', onPopState);
       win.removeEventListener('pageshow', sync);
+      win.removeEventListener('pointerup', onInteraction);
+      win.removeEventListener('keydown', onInteraction);
     },
   };
 }

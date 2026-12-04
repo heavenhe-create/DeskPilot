@@ -1,19 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { installExitGuard, type NavigationState } from '../../../web/src/lib/exitGuard';
+import { hasConnectionPage, installExitGuard, type NavigationState } from '../../../web/src/lib/exitGuard';
 
 function browser(initial: unknown = {}, previous = true) {
-  const listeners = new Map<string, Set<() => void>>();
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
   const entries: unknown[] = previous ? [null, initial] : [initial];
   let index = entries.length - 1;
   const pending: Array<() => void> = [];
-  const emit = (name: string) => listeners.get(name)?.forEach((fn) => fn());
+  const emit = (name: string, event: unknown = {}) => listeners.get(name)?.forEach((fn) => fn(event));
   const win = {
+    navigator: { userActivation: { hasBeenActive: true } },
     location: { href: 'https://deskpilot.example/' },
-    addEventListener(name: string, fn: () => void) {
+    addEventListener(name: string, fn: (event: unknown) => void) {
       if (!listeners.has(name)) listeners.set(name, new Set());
       listeners.get(name)!.add(fn);
     },
-    removeEventListener(name: string, fn: () => void) { listeners.get(name)?.delete(fn); },
+    removeEventListener(name: string, fn: (event: unknown) => void) { listeners.get(name)?.delete(fn); },
     history: {
       get state() { return entries[index]; },
       pushState(state: unknown) { entries.splice(++index); entries.push(state); },
@@ -21,7 +22,7 @@ function browser(initial: unknown = {}, previous = true) {
     },
   };
   const state: NavigationState = {
-    connected: true, inChat: false, settingsOpen: false, confirmationOpen: false,
+    hasConnection: true, inChat: false, settingsOpen: false, confirmationOpen: false,
   };
   const onBack = vi.fn((action: string) => {
     if (action === 'show-list') state.inChat = false;
@@ -37,6 +38,27 @@ function browser(initial: unknown = {}, previous = true) {
 }
 
 describe('application Back navigation', () => {
+  it.each(['connecting', 'connected', 'disconnected'])('protects the list while %s without opening a chat', (phase) => {
+    const b = browser(); b.state.hasConnection = hasConnectionPage(true, phase);
+    b.install(); b.back(); expect(b.state.confirmationOpen).toBe(true);
+  });
+  it('excludes pairing and unauthorized screens', () => {
+    expect(hasConnectionPage(false, 'disconnected')).toBe(false);
+    expect(hasConnectionPage(true, 'unauthorized')).toBe(false);
+  });
+  it('arms after tapping the list without opening a session', () => {
+    const b = browser(); b.win.navigator.userActivation.hasBeenActive = false;
+    const guard = b.install(); expect(b.length).toBe(2);
+    b.emit('pointerup', { isTrusted: false }); expect(b.length).toBe(2);
+    b.emit('pointerup', { isTrusted: true }); expect(b.length).toBe(3);
+    b.back(); expect(b.state.confirmationOpen).toBe(true);
+    guard.dispose(); expect(b.listeners.get('pointerup')?.size).toBe(0);
+  });
+  it('arms after keyboard interaction without opening a session', () => {
+    const b = browser(); b.win.navigator.userActivation.hasBeenActive = false;
+    b.install(); b.emit('keydown', { isTrusted: true }); b.back();
+    expect(b.state.confirmationOpen).toBe(true);
+  });
   it('returns chat to list before asking to exit', () => {
     const b = browser(); b.state.inChat = true; b.install(); b.back();
     expect(b.state.inChat).toBe(false);
@@ -58,30 +80,30 @@ describe('application Back navigation', () => {
     expect(b.length).toBe(3);
   });
   it('does not intercept the unconnected pairing screen', () => {
-    const b = browser(); b.state.connected = false; b.install(); b.back();
+    const b = browser(); b.state.hasConnection = false; b.install(); b.back();
     expect(b.index).toBe(0); expect(b.onBack).not.toHaveBeenCalled();
   });
   it('supports a standalone entry, confirmed disconnect, and reconnect', () => {
     const b = browser({}, false); const guard = b.install(); b.back();
     expect(b.state.confirmationOpen).toBe(true);
     // Confirm exits to PairingScreen, never relies on a nonexistent previous page.
-    b.state.confirmationOpen = false; b.state.connected = false;
+    b.state.confirmationOpen = false; b.state.hasConnection = false;
     guard.sync(); b.flush();
     expect(b.index).toBe(0);
     b.back(); expect(b.index).toBe(0);
-    b.state.connected = true; guard.sync(); b.back();
+    b.state.hasConnection = true; guard.sync(); b.back();
     expect(b.state.confirmationOpen).toBe(true); expect(b.length).toBe(2);
   });
   it('does not open a confirmation when navigating directly to pairing to add a host', () => {
     const b = browser(); b.state.settingsOpen = true; const guard = b.install();
-    b.state.settingsOpen = false; b.state.connected = false; guard.sync(); b.flush();
+    b.state.settingsOpen = false; b.state.hasConnection = false; guard.sync(); b.flush();
     expect(b.onBack).not.toHaveBeenCalled();
     b.back(); expect(b.index).toBe(0);
   });
   it('handles reconnect before asynchronous history cleanup completes', () => {
     const b = browser(); const guard = b.install();
-    b.state.connected = false; guard.sync();
-    b.state.connected = true; guard.sync(); b.flush(); b.back();
+    b.state.hasConnection = false; guard.sync();
+    b.state.hasConnection = true; guard.sync(); b.flush(); b.back();
     expect(b.state.confirmationOpen).toBe(true);
   });
   it.each([null, 'abc', 42, ['a'], new Date()])('accepts non-object or non-plain history state %s', (initial) => {
