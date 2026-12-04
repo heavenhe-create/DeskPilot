@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import qrcodeTerminal from 'qrcode-terminal';
 import type { ProviderId } from '@deskpilot/protocol';
 import { AntigravityAdapter } from './adapters/antigravity.js';
@@ -24,7 +27,19 @@ interface CliArgs {
   cwd?: string;
   sshHosts: string[];
   providers?: ProviderId[];
+  version: boolean;
   help: boolean;
+}
+
+function getCliPackageVersion(): string {
+  try {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const pkgPath = path.resolve(thisDir, '../package.json');
+    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return raw.version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -33,6 +48,7 @@ function parseArgs(argv: string[]): CliArgs {
     tailscale: false,
     demo: false,
     sshHosts: [],
+    version: false,
     help: false,
   };
 
@@ -41,6 +57,8 @@ function parseArgs(argv: string[]): CliArgs {
     if (arg === 'start') continue;
     if (arg === '-h' || arg === '--help') {
       args.help = true;
+    } else if (arg === '-v' || arg === '--version') {
+      args.version = true;
     } else if (arg === '--port' && argv[i + 1]) {
       args.port = Number(argv[++i]);
     } else if (arg === '--host' && argv[i + 1]) {
@@ -119,6 +137,7 @@ DeskPilot — 轻量本地 AI Agent 桥接服务 (Antigravity / Codex / Claude C
   --ssh-hosts <主机列表>   额外挂载的 SSH 远端主机（Codex & Antigravity 共用；默认自动发现已配 SSH）
   --providers <列表>       指定启用的适配器，逗号分隔（如 antigravity,codex,claude）
   --demo                   额外开启 Demo Sandbox 演示适配器（用于离线测试审批与流式输出）
+  -v, --version            显示当前版本号
   -h, --help               显示帮助信息
 `);
 }
@@ -144,6 +163,11 @@ async function main(): Promise<void> {
   }
 
   const cli = parseArgs(rawArgv);
+  const pkgVersion = getCliPackageVersion();
+  if (cli.version) {
+    console.log(`deskpilot-cli v${pkgVersion}`);
+    process.exit(0);
+  }
   if (cli.help) {
     printHelp();
     process.exit(0);
@@ -221,7 +245,7 @@ async function main(): Promise<void> {
   const encodedToken = encodeURIComponent(config.token);
 
   console.log('==============================================================');
-  console.log(`  DeskPilot Bridge 已就绪  (${config.hostName})`);
+  console.log(`  DeskPilot Bridge v${pkgVersion} 已就绪  (${config.hostName})`);
   console.log('==============================================================');
   console.log(`  网络模式 : ${modeDisplay}`);
   console.log(`  扫码直达 : ${server.pairUrl}`);
