@@ -231,71 +231,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Mic size={13} /> 语音与提醒
             </div>
             <div className="settings-card">
-              <div className="pref-row">
-                <div className="pref-copy">
-                  <strong>说完自动发送</strong>
-                  <span>开启后语音结束直接发给电脑；关闭则先填入输入框</span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={prefs.voiceMode === 'direct'}
-                  className={`toggle-switch ${prefs.voiceMode === 'direct' ? 'on' : ''}`}
-                  onClick={() =>
-                    onUpdatePrefs({
-                      voiceMode: prefs.voiceMode === 'direct' ? 'preview' : 'direct',
-                    })
-                  }
-                >
-                  <span />
-                </button>
-              </div>
-
-              <div className="pref-row">
-                <div className="pref-copy">
-                  <strong>口令控制</strong>
-                  <span>语音说“停止任务 / 新建会话 / 切换到xxx”直接执行动作</span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={prefs.voiceCommandRouting}
-                  className={`toggle-switch ${prefs.voiceCommandRouting ? 'on' : ''}`}
-                  onClick={() =>
-                    onUpdatePrefs({ voiceCommandRouting: !prefs.voiceCommandRouting })
-                  }
-                >
-                  <span />
-                </button>
-              </div>
-
-              <div className="pref-row">
-                <div className="pref-copy">
-                  <strong>语音识别语言</strong>
-                  <span>
-                    {cloudAsrProvider !== 'none'
-                      ? `引擎：云端转写 (${cloudAsrProvider})`
-                      : '引擎：浏览器原生语音（免费）'}
-                  </span>
-                </div>
-                <div className="seg-control">
-                  {(
-                    [
-                      ['zh-CN', '中文'],
-                      ['en-US', 'EN'],
-                    ] as Array<[VoiceLang, string]>
-                  ).map(([val, label]) => (
+              {cloudAsrProvider !== 'none' ? (
+                <>
+                  <div className="pref-row">
+                    <div className="pref-copy">
+                      <strong>说完自动发送</strong>
+                      <span>开启后语音结束直接发给电脑；关闭则先填入输入框</span>
+                    </div>
                     <button
-                      key={val}
                       type="button"
-                      className={prefs.voiceLang === val ? 'active' : ''}
-                      onClick={() => onUpdatePrefs({ voiceLang: val })}
+                      role="switch"
+                      aria-checked={prefs.voiceMode === 'direct'}
+                      className={`toggle-switch ${prefs.voiceMode === 'direct' ? 'on' : ''}`}
+                      onClick={() =>
+                        onUpdatePrefs({
+                          voiceMode: prefs.voiceMode === 'direct' ? 'preview' : 'direct',
+                        })
+                      }
                     >
-                      {label}
+                      <span />
                     </button>
-                  ))}
+                  </div>
+
+                  <div className="pref-row">
+                    <div className="pref-copy">
+                      <strong>口令控制</strong>
+                      <span>语音说“停止任务 / 新建会话 / 切换到xxx”直接执行动作</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.voiceCommandRouting}
+                      className={`toggle-switch ${prefs.voiceCommandRouting ? 'on' : ''}`}
+                      onClick={() =>
+                        onUpdatePrefs({ voiceCommandRouting: !prefs.voiceCommandRouting })
+                      }
+                    >
+                      <span />
+                    </button>
+                  </div>
+
+                  <div className="pref-row">
+                    <div className="pref-copy">
+                      <strong>语音识别语言</strong>
+                      <span>{`引擎：云端转写 (${cloudAsrProvider})`}</span>
+                    </div>
+                    <div className="seg-control">
+                      {(
+                        [
+                          ['zh-CN', '中文'],
+                          ['en-US', 'EN'],
+                        ] as Array<[VoiceLang, string]>
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={prefs.voiceLang === val ? 'active' : ''}
+                          onClick={() => onUpdatePrefs({ voiceLang: val })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="pref-row">
+                  <div className="pref-copy">
+                    <strong>语音输入</strong>
+                    <span>
+                      推荐直接使用手机键盘自带语音键；如需应用内直录，可在电脑端配置 OPENAI_API_KEY 或 GEMINI_API_KEY 自动解锁
+                    </span>
+                  </div>
+                  <span className="status-chip status-idle">键盘语音</span>
                 </div>
-              </div>
+              )}
 
               <div className="pref-row">
                 <div className="pref-copy">

@@ -89,8 +89,10 @@ export function startWebSpeechRecognition(options: {
     if (cancelled) return;
     if (ev.error === 'no-speech') {
       options.onError('未检测到语音，请靠近麦克风重试');
-    } else if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-      options.onError('麦克风权限未开启（部分手机浏览器在 HTTP 局域网下需使用系统键盘语音输入或 HTTPS/Tailscale）');
+    } else if (ev.error === 'not-allowed') {
+      options.onError('浏览器麦克风权限未开启，请在系统与站点权限中允许麦克风');
+    } else if (ev.error === 'service-not-allowed' || ev.error === 'network') {
+      options.onError('当前手机未启用系统语音识别服务，请直接使用手机键盘语音输入');
     } else {
       options.onError(`语音识别出错：${ev.error}`);
     }

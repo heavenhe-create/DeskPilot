@@ -301,44 +301,48 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <SlidersHorizontal size={15} />
               </button>
               {optionsOpen && (
-                <div className="chat-options-popover" role="dialog" aria-label="语音与显示开关">
+                <div className="chat-options-popover" role="dialog" aria-label="快捷开关">
                   <div className="mode-popover-header">快捷开关</div>
-                  <div className="pref-row compact-pref-row">
-                    <div className="pref-copy">
-                      <strong>说完自动发送</strong>
-                      <span>关闭时先填入输入框预览</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.voiceMode === 'direct'}
-                      className={`toggle-switch ${prefs.voiceMode === 'direct' ? 'on' : ''}`}
-                      onClick={() =>
-                        onUpdatePrefs({
-                          voiceMode: prefs.voiceMode === 'direct' ? 'preview' : 'direct',
-                        })
-                      }
-                    >
-                      <span />
-                    </button>
-                  </div>
-                  <div className="pref-row compact-pref-row">
-                    <div className="pref-copy">
-                      <strong>口令控制</strong>
-                      <span>支持“停止任务 / 新建会话 / 切换到…”</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prefs.voiceCommandRouting}
-                      className={`toggle-switch ${prefs.voiceCommandRouting ? 'on' : ''}`}
-                      onClick={() =>
-                        onUpdatePrefs({ voiceCommandRouting: !prefs.voiceCommandRouting })
-                      }
-                    >
-                      <span />
-                    </button>
-                  </div>
+                  {cloudAsrAvailable && (
+                    <>
+                      <div className="pref-row compact-pref-row">
+                        <div className="pref-copy">
+                          <strong>说完自动发送</strong>
+                          <span>关闭时先填入输入框预览</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={prefs.voiceMode === 'direct'}
+                          className={`toggle-switch ${prefs.voiceMode === 'direct' ? 'on' : ''}`}
+                          onClick={() =>
+                            onUpdatePrefs({
+                              voiceMode: prefs.voiceMode === 'direct' ? 'preview' : 'direct',
+                            })
+                          }
+                        >
+                          <span />
+                        </button>
+                      </div>
+                      <div className="pref-row compact-pref-row">
+                        <div className="pref-copy">
+                          <strong>口令控制</strong>
+                          <span>支持“停止任务 / 新建会话 / 切换到…”</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={prefs.voiceCommandRouting}
+                          className={`toggle-switch ${prefs.voiceCommandRouting ? 'on' : ''}`}
+                          onClick={() =>
+                            onUpdatePrefs({ voiceCommandRouting: !prefs.voiceCommandRouting })
+                          }
+                        >
+                          <span />
+                        </button>
+                      </div>
+                    </>
+                  )}
                   <div className="pref-row compact-pref-row">
                     <div className="pref-copy">
                       <strong>默认展开步骤</strong>

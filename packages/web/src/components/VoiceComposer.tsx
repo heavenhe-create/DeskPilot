@@ -3,9 +3,7 @@ import { Mic, MicOff, Send, Square } from 'lucide-react';
 import type { UserPreferences } from '../lib/preferences';
 import {
   isMediaRecorderSupported,
-  isWebSpeechSupported,
   startCloudAudioCapture,
-  startWebSpeechRecognition,
   type VoiceSessionHandle,
 } from '../lib/voice';
 
@@ -70,6 +68,8 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
     }
   };
 
+  const showMicButton = Boolean(cloudAsrAvailable) && isMediaRecorderSupported();
+
   const toggleRecording = async () => {
     setVoiceError(null);
     if (recording) {
@@ -77,27 +77,7 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
       return;
     }
 
-    // Prefer native zero-config Web Speech API when available
-    if (isWebSpeechSupported()) {
-      setRecording(true);
-      setInterimText('正在聆听，请说话...');
-      const handle = startWebSpeechRecognition({
-        lang: prefs.voiceLang,
-        onInterim: (t) => setInterimText(t || '正在聆听...'),
-        onFinal: handleVoiceFinal,
-        onError: (err) => setVoiceError(err),
-        onEnd: () => {
-          setRecording(false);
-          setInterimText('');
-          handleRef.current = null;
-        },
-      });
-      handleRef.current = handle;
-      return;
-    }
-
-    // Fallback to cloud ASR capture if configured
-    if (cloudAsrAvailable && isMediaRecorderSupported()) {
+    if (showMicButton) {
       setRecording(true);
       setInterimText('录音中，再次点击结束并转写...');
       const handle = await startCloudAudioCapture({
@@ -115,10 +95,6 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
       handleRef.current = handle;
       return;
     }
-
-    setVoiceError(
-      '当前浏览器不支持网页语音识别。可直接使用手机输入法自带麦克风语音输入，或在电脑端配置 OPENAI_API_KEY / GEMINI_API_KEY 开启云端转写。',
-    );
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -153,16 +129,18 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
       {voiceError && <div className="voice-error-banner">{voiceError}</div>}
 
       <div className="composer-row">
-        <button
-          type="button"
-          className={`mic-btn ${recording ? 'recording' : ''}`}
-          onClick={() => void toggleRecording()}
-          disabled={disabled}
-          aria-label={recording ? '停止录音' : '开始语音输入'}
-          title={recording ? '点击结束说话' : '点击语音输入'}
-        >
-          {recording ? <MicOff size={19} /> : <Mic size={19} />}
-        </button>
+        {showMicButton && (
+          <button
+            type="button"
+            className={`mic-btn ${recording ? 'recording' : ''}`}
+            onClick={() => void toggleRecording()}
+            disabled={disabled}
+            aria-label={recording ? '停止录音' : '开始语音输入'}
+            title={recording ? '点击结束说话' : '点击语音输入'}
+          >
+            {recording ? <MicOff size={19} /> : <Mic size={19} />}
+          </button>
+        )}
 
         <textarea
           ref={textareaRef}
@@ -175,7 +153,13 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
             e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
           }}
           onKeyDown={handleKeyDown}
-          placeholder={isRunning ? '任务运行中，点击右侧停止...' : '输入消息，或点左侧语音...'}
+          placeholder={
+            isRunning
+              ? '任务运行中，点击右侧停止...'
+              : showMicButton
+                ? '输入消息，或点左侧语音...'
+                : '输入消息，或使用键盘语音输入...'
+          }
         />
 
         {showStopButton ? (
