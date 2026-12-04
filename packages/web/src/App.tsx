@@ -85,6 +85,10 @@ export const App: React.FC = () => {
     Record<string, InteractionRequest[]>
   >({});
   const [loadingHistoryKey, setLoadingHistoryKey] = useState<string | null>(null);
+  const [refreshingHistoryKey, setRefreshingHistoryKey] = useState<string | null>(null);
+  const [refreshingSessions, setRefreshingSessions] = useState(false);
+  const [writerLockedByKey, setWriterLockedByKey] = useState<Record<string, boolean>>({});
+  const [forkingKey, setForkingKey] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cloudAsrProvider, setCloudAsrProvider] = useState<string>('none');
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
@@ -125,7 +129,34 @@ export const App: React.FC = () => {
   const clientRef = useRef<DeskPilotWsClient | null>(null);
   const activeKeyRef = useRef<string | null>(null);
   activeKeyRef.current = activeSessionKey;
+  const sessionsRef = useRef<SessionSummary[]>(sessions);
+  sessionsRef.current = sessions;
   const messageHandlerRef = useRef<(msg: ServerMessage) => void>(() => {});
+  const refreshTimeoutRef = useRef<number | null>(null);
+  const historyRefreshTimeoutRef = useRef<number | null>(null);
+  const lastAutoRefreshAtRef = useRef<number>(0);
+  const lastSentPromptByKeyRef = useRef<
+    Record<string, { prompt: string; attachments?: MessageAttachment[] }>
+  >({});
+
+  const requestRefreshSessions = useCallback((silent = false) => {
+    const client = clientRef.current;
+    if (!client) return;
+    if (!silent) {
+      setRefreshingSessions(true);
+      if (refreshTimeoutRef.current !== null) {
+        window.clearTimeout(refreshTimeoutRef.current);
+      }
+      refreshTimeoutRef.current = window.setTimeout(() => {
+        refreshTimeoutRef.current = null;
+        setRefreshingSessions(false);
+      }, 8000);
+    }
+    client.send({
+      type: 'sessions.list',
+      limit: prefsRef.current.sessionLimit,
+    });
+  }, []);
 
   const showToast = useCallback((banner: Omit<ToastBanner, 'id'>) => {
     const id = `${Date.now()}-${Math.random()}`;
@@ -206,12 +237,32 @@ export const App: React.FC = () => {
           break;
         }
         case 'sessions.list.result': {
+          if (refreshTimeoutRef.current !== null) {
+            window.clearTimeout(refreshTimeoutRef.current);
+            refreshTimeoutRef.current = null;
+          }
+          setRefreshingSessions(false);
           const deduped = new Map<string, SessionSummary>();
           for (const s of msg.sessions) {
             const key = makeSessionKey(s.provider, s.id);
             const prev = deduped.get(key);
             if (!prev || s.updatedAt >= prev.updatedAt) {
               deduped.set(key, s);
+            }
+          }
+          const curActiveKey = activeKeyRef.current;
+          if (curActiveKey && !deduped.has(curActiveKey)) {
+            const existedBefore = sessionsRef.current.some(
+              (s) => makeSessionKey(s.provider, s.id) === curActiveKey,
+            );
+            if (existedBefore) {
+              unsubscribeKey(curActiveKey);
+              setActiveSessionKey(null);
+              showToast({
+                title: '会话已归档或移除',
+                body: '当前会话已在电脑端归档或删除，已返回会话列表。',
+                kind: 'info',
+              });
             }
           }
           setSessions(Array.from(deduped.values()));
@@ -228,6 +279,7 @@ export const App: React.FC = () => {
           break;
         }
         case 'session.created': {
+          setForkingKey(null);
           setSessions((prev) => [
             msg.session,
             ...prev.filter(
@@ -242,6 +294,11 @@ export const App: React.FC = () => {
         case 'session.history': {
           const key = makeSessionKey(msg.provider, msg.sessionId);
           setLoadingHistoryKey((cur) => (cur === key ? null : cur));
+          setRefreshingHistoryKey((cur) => (cur === key ? null : cur));
+          if (historyRefreshTimeoutRef.current !== null) {
+            window.clearTimeout(historyRefreshTimeoutRef.current);
+            historyRefreshTimeoutRef.current = null;
+          }
           setMessagesByKey((prev) => ({ ...prev, [key]: msg.messages }));
           setInteractionsByKey((prev) => ({ ...prev, [key]: msg.pendingInteractions }));
           setSessions((prev) => {
@@ -363,7 +420,29 @@ export const App: React.FC = () => {
           }
           break;
         }
+        case 'ack': {
+          if (msg.ok && activeKeyRef.current) {
+            const k = activeKeyRef.current;
+            setWriterLockedByKey((prev) => (prev[k] ? { ...prev, [k]: false } : prev));
+          }
+          break;
+        }
         case 'error': {
+          setForkingKey(null);
+          if (msg.code === 'codex_writer_locked' && msg.provider && msg.sessionId) {
+            const lockedKey = makeSessionKey(msg.provider, msg.sessionId);
+            setWriterLockedByKey((prev) => ({ ...prev, [lockedKey]: true }));
+            if (activeKeyRef.current !== lockedKey) {
+              showToast({
+                title: '操作提示',
+                body: msg.message,
+                provider: msg.provider,
+                sessionId: msg.sessionId,
+                kind: 'warning',
+              });
+            }
+            break;
+          }
           showToast({
             title: '操作提示',
             body: msg.message,
@@ -373,7 +452,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [activeHost, selectSession, sessions, showToast],
+    [activeHost, selectSession, sessions, showToast, unsubscribeKey],
   );
 
   messageHandlerRef.current = handleServerMessage;
@@ -410,9 +489,46 @@ export const App: React.FC = () => {
       .catch(() => {});
 
     return () => {
+      if (refreshTimeoutRef.current !== null) {
+        window.clearTimeout(refreshTimeoutRef.current);
+        refreshTimeoutRef.current = null;
+      }
+      if (historyRefreshTimeoutRef.current !== null) {
+        window.clearTimeout(historyRefreshTimeoutRef.current);
+        historyRefreshTimeoutRef.current = null;
+      }
+      setRefreshingSessions(false);
+      setRefreshingHistoryKey(null);
+      setForkingKey(null);
       client.dispose();
     };
   }, [activeHost?.id, activeHost?.baseUrl, activeHost?.token]);
+
+  // Silently sync sessions & active chat history when returning to the app / foreground tab
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (phase !== 'connected') return;
+      const now = Date.now();
+      if (now - lastAutoRefreshAtRef.current < 5_000) return;
+      lastAutoRefreshAtRef.current = now;
+      requestRefreshSessions(true);
+      if (activeKeyRef.current) {
+        const sep = activeKeyRef.current.indexOf(':');
+        if (sep > 0) {
+          const provider = activeKeyRef.current.slice(0, sep) as ProviderId;
+          const sessionId = activeKeyRef.current.slice(sep + 1);
+          clientRef.current?.send({
+            type: 'session.subscribe',
+            provider,
+            sessionId,
+          });
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [phase, requestRefreshSessions]);
 
   const activeSession = useMemo(() => {
     if (!activeSessionKey) return null;
@@ -526,13 +642,69 @@ export const App: React.FC = () => {
       }
     }
 
+    const key = makeSessionKey(activeSession.provider, activeSession.id);
+    const normalizedAttachments = attachments && attachments.length > 0 ? attachments : undefined;
+    lastSentPromptByKeyRef.current[key] = {
+      prompt: text,
+      attachments: normalizedAttachments,
+    };
+    setWriterLockedByKey((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
+
     clientRef.current?.send({
       type: 'prompt.send',
       provider: activeSession.provider,
       sessionId: activeSession.id,
       prompt: text,
       cwd: activeSession.cwd,
-      attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      attachments: normalizedAttachments,
+    });
+  };
+
+  const handleRefreshActiveHistory = () => {
+    if (!activeSession || !activeSessionKey) return;
+    setRefreshingHistoryKey(activeSessionKey);
+    if (historyRefreshTimeoutRef.current !== null) {
+      window.clearTimeout(historyRefreshTimeoutRef.current);
+    }
+    historyRefreshTimeoutRef.current = window.setTimeout(() => {
+      historyRefreshTimeoutRef.current = null;
+      setRefreshingHistoryKey(null);
+    }, 6000);
+    clientRef.current?.send({
+      type: 'session.subscribe',
+      provider: activeSession.provider,
+      sessionId: activeSession.id,
+    });
+  };
+
+  const handleRetryLockedSession = () => {
+    if (!activeSession || !activeSessionKey) return;
+    setWriterLockedByKey((prev) => ({ ...prev, [activeSessionKey]: false }));
+    const draft = lastSentPromptByKeyRef.current[activeSessionKey];
+    if (draft && (draft.prompt.trim() || draft.attachments?.length)) {
+      clientRef.current?.send({
+        type: 'prompt.send',
+        provider: activeSession.provider,
+        sessionId: activeSession.id,
+        prompt: draft.prompt,
+        cwd: activeSession.cwd,
+        attachments: draft.attachments,
+      });
+    }
+  };
+
+  const handleForkActiveSession = () => {
+    if (!activeSession || !activeSessionKey) return;
+    const draft = lastSentPromptByKeyRef.current[activeSessionKey];
+    delete lastSentPromptByKeyRef.current[activeSessionKey];
+    setWriterLockedByKey((prev) => ({ ...prev, [activeSessionKey]: false }));
+    setForkingKey(activeSessionKey);
+    clientRef.current?.send({
+      type: 'session.fork',
+      provider: activeSession.provider,
+      sessionId: activeSession.id,
+      prompt: draft?.prompt,
+      attachments: draft?.attachments,
     });
   };
 
@@ -619,12 +791,8 @@ export const App: React.FC = () => {
         groupMode={prefs.groupMode}
         onChangeGroupMode={(groupMode) => updatePrefs({ groupMode })}
         onSelectSession={selectSession}
-        onRefresh={() =>
-          clientRef.current?.send({
-            type: 'sessions.list',
-            limit: prefsRef.current.sessionLimit,
-          })
-        }
+        refreshing={refreshingSessions}
+        onRefresh={() => requestRefreshSessions(false)}
         onCreateSession={handleCreateSession}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -637,12 +805,27 @@ export const App: React.FC = () => {
           messages={messagesByKey[activeSessionKey!] || []}
           pendingInteractions={interactionsByKey[activeSessionKey!] || []}
           loadingHistory={loadingHistoryKey === activeSessionKey}
+          refreshingHistory={refreshingHistoryKey === activeSessionKey}
+          writerLocked={Boolean(activeSessionKey && writerLockedByKey[activeSessionKey])}
+          hasPendingLockedPrompt={Boolean(
+            activeSessionKey &&
+              (lastSentPromptByKeyRef.current[activeSessionKey]?.prompt.trim() ||
+                lastSentPromptByKeyRef.current[activeSessionKey]?.attachments?.length),
+          )}
+          forking={forkingKey === activeSessionKey}
           cloudAsrAvailable={cloudAsrProvider !== 'none'}
           prefs={prefs}
           onUpdatePrefs={updatePrefs}
           onBack={() => {
             unsubscribeKey(activeSessionKey);
             setActiveSessionKey(null);
+          }}
+          onRefreshHistory={handleRefreshActiveHistory}
+          onRetryLocked={handleRetryLockedSession}
+          onForkSession={handleForkActiveSession}
+          onDismissLock={() => {
+            if (!activeSessionKey) return;
+            setWriterLockedByKey((prev) => ({ ...prev, [activeSessionKey]: false }));
           }}
           onSendText={(t, fromVoice, cmdRoute, attachments) =>
             void handleSendText(t, fromVoice, cmdRoute, attachments)

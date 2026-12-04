@@ -15,6 +15,15 @@ function makeSessionKey(provider: ProviderId, sessionId: string): string {
   return `${provider}:${sessionId}`;
 }
 
+function computeSessionListFingerprint(sessions: SessionSummary[]): string {
+  return sessions
+    .map(
+      (s) =>
+        `${s.provider}:${s.id}:${s.title}:${s.status}:${s.updatedAt}:${s.pendingInteractionCount}:${s.cwd}`,
+    )
+    .join('|');
+}
+
 export interface ClientSink {
   id: string;
   authenticated: boolean;
@@ -28,6 +37,8 @@ export interface SessionHubOptions {
   hostName: string;
   defaultCwd: string;
   adapters: AgentAdapter[];
+  /** Periodic session-list diff interval in ms while >=1 client is connected. Default 12000; 0 disables. */
+  sessionSyncIntervalMs?: number;
 }
 
 export class SessionHub {
@@ -36,11 +47,17 @@ export class SessionHub {
   private readonly token: string;
   private readonly hostName: string;
   private readonly defaultCwd: string;
+  private readonly sessionSyncIntervalMs: number;
+  private syncTimer: NodeJS.Timeout | null = null;
+  private syncInFlight = false;
+  private lastListLimit = 150;
+  private lastListFingerprint = '';
 
   constructor(options: SessionHubOptions) {
     this.token = options.token;
     this.hostName = options.hostName;
     this.defaultCwd = options.defaultCwd;
+    this.sessionSyncIntervalMs = options.sessionSyncIntervalMs ?? 12_000;
     for (const adapter of options.adapters) {
       this.adapters.set(adapter.id, adapter);
     }
@@ -58,6 +75,16 @@ export class SessionHub {
         this.broadcast({
           type: 'session.updated',
           session,
+        });
+      },
+      onHistoryReplaced: (provider, sessionId, session, messages, pendingInteractions) => {
+        this.broadcastToSession(provider, sessionId, {
+          type: 'session.history',
+          provider,
+          sessionId,
+          session,
+          messages,
+          pendingInteractions,
         });
       },
       onMessageUpsert: (provider: ProviderId, sessionId: string, message: ChatMessage) => {
@@ -115,9 +142,19 @@ export class SessionHub {
         }
       }),
     );
+
+    if (this.sessionSyncIntervalMs > 0) {
+      this.syncTimer = setInterval(() => {
+        void this.syncSessionListIfChanged();
+      }, this.sessionSyncIntervalMs);
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
     for (const client of this.clients.values()) {
       client.close(1001, 'Server shutting down');
     }
@@ -131,7 +168,11 @@ export class SessionHub {
     return Array.from(this.adapters.values()).map((a) => a.getStatus());
   }
 
-  async listAllSessions(providerFilter?: ProviderId, limit = 150): Promise<SessionSummary[]> {
+  async listAllSessions(
+    providerFilter?: ProviderId,
+    limit = 150,
+    options?: { forceRemote?: boolean },
+  ): Promise<SessionSummary[]> {
     const targets = providerFilter
       ? [this.adapters.get(providerFilter)].filter((a): a is AgentAdapter => Boolean(a))
       : Array.from(this.adapters.values());
@@ -141,7 +182,7 @@ export class SessionHub {
       targets.map(async (adapter) => {
         if (!adapter.getStatus().available) return [];
         try {
-          return await adapter.listSessions(perAdapterLimit);
+          return await adapter.listSessions(perAdapterLimit, options);
         } catch (err) {
           console.warn(`[deskpilot] listSessions failed for ${adapter.id}:`, err);
           return [];
@@ -235,7 +276,12 @@ export class SessionHub {
           break;
         }
         case 'sessions.list': {
-          const sessions = await this.listAllSessions(msg.provider, msg.limit ?? 150);
+          const limit = msg.limit ?? 150;
+          const sessions = await this.listAllSessions(msg.provider, limit, { forceRemote: true });
+          if (!msg.provider) {
+            this.lastListLimit = limit;
+            this.lastListFingerprint = computeSessionListFingerprint(sessions);
+          }
           client.send({
             type: 'sessions.list.result',
             requestId: msg.requestId,
@@ -272,6 +318,27 @@ export class SessionHub {
             prompt: msg.prompt,
             model: msg.model,
             reasoningEffort: msg.reasoningEffort,
+          });
+          this.subscribeClient(client, msg.provider, session.id);
+          client.send({
+            type: 'session.created',
+            requestId: msg.requestId,
+            session,
+          });
+          this.broadcast({
+            type: 'session.updated',
+            session,
+          });
+          break;
+        }
+        case 'session.fork': {
+          const adapter = this.requireAdapter(msg.provider);
+          if (!adapter.forkSession) {
+            throw new Error(`Provider "${msg.provider}" does not support forking sessions.`);
+          }
+          const session = await adapter.forkSession(msg.sessionId, {
+            prompt: msg.prompt,
+            attachments: msg.attachments,
           });
           this.subscribeClient(client, msg.provider, session.id);
           client.send({
@@ -322,12 +389,46 @@ export class SessionHub {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const code =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'adapter_error';
       client.send({
         type: 'error',
         requestId: 'requestId' in msg ? msg.requestId : undefined,
-        code: 'adapter_error',
+        code,
         message,
+        provider: 'provider' in msg ? msg.provider : undefined,
+        sessionId: 'sessionId' in msg ? msg.sessionId : undefined,
       });
+    }
+  }
+
+  private hasAuthenticatedClients(): boolean {
+    for (const c of this.clients.values()) {
+      if (c.authenticated) return true;
+    }
+    return false;
+  }
+
+  private async syncSessionListIfChanged(): Promise<void> {
+    if (this.syncInFlight || !this.hasAuthenticatedClients()) return;
+    this.syncInFlight = true;
+    try {
+      const sessions = await this.listAllSessions(undefined, this.lastListLimit, {
+        forceRemote: false,
+      });
+      const fingerprint = computeSessionListFingerprint(sessions);
+      if (fingerprint === this.lastListFingerprint) return;
+      this.lastListFingerprint = fingerprint;
+      this.broadcast({
+        type: 'sessions.list.result',
+        sessions,
+      });
+    } catch {
+      // Ignore transient background sync errors
+    } finally {
+      this.syncInFlight = false;
     }
   }
 

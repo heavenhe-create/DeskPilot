@@ -69,6 +69,8 @@ interface AgySummaryDbMeta {
   title?: string;
   cwd?: string;
   running?: boolean;
+  archived?: boolean;
+  isChildConversation?: boolean;
 }
 
 interface RemoteScanItem {
@@ -84,6 +86,8 @@ interface RemoteScanItem {
     title?: string;
     workspaceUris?: string;
     status?: string;
+    archived?: boolean;
+    isChild?: boolean;
   };
 }
 
@@ -97,7 +101,7 @@ interface RemoteTranscriptPayload {
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONTINUATION_MARKER_PREFIX = '[DESKPILOT_CONTINUATION:';
 const LEGACY_CONTINUATION_PREFIX = '以下是之前 Antigravity 桌面端会话的最近上下文';
-const REMOTE_SCAN_TTL_MS = 4_000;
+const REMOTE_SCAN_TTL_MS = 20_000;
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const nodeRequire = createRequire(import.meta.url);
 
@@ -138,6 +142,10 @@ interface SqliteDbLike {
 }
 type SqliteCtorLike = new (path: string, opts?: { readOnly?: boolean }) => SqliteDbLike;
 
+export function isAntigravityAnnotationArchived(pbtxt: string): boolean {
+  return /(?:^|\s)(?:is_)?archived\s*:\s*(?:true|1)(?:\s|$)/i.test(pbtxt);
+}
+
 function loadLocalSummaryDbMap(): Map<string, AgySummaryDbMeta> {
   const result = new Map<string, AgySummaryDbMeta>();
   let DatabaseSyncCtor: SqliteCtorLike | null = null;
@@ -146,46 +154,106 @@ function loadLocalSummaryDbMap(): Map<string, AgySummaryDbMeta> {
     const mod = nodeRequire('node:sqlite') as { DatabaseSync?: SqliteCtorLike };
     DatabaseSyncCtor = mod?.DatabaseSync || null;
   } catch {
-    return result;
+    DatabaseSyncCtor = null;
   }
-  if (!DatabaseSyncCtor) return result;
 
   // Read cli DB first, then desktop DB so desktop summarized titles & live status win
   for (const sub of ['antigravity-cli', 'antigravity']) {
-    const dbPath = path.join(os.homedir(), '.gemini', sub, 'conversation_summaries.db');
-    if (!fs.existsSync(dbPath)) continue;
-    let db: SqliteDbLike | null = null;
-    try {
-      db = new DatabaseSyncCtor(dbPath, { readOnly: true });
-      const rows = db
-        .prepare(
-          'SELECT conversation_id, title, workspace_uris, status FROM conversation_summaries',
-        )
-        .all();
-      for (const row of rows) {
-        const id = typeof row.conversation_id === 'string' ? row.conversation_id : '';
-        if (!id) continue;
-        const prev = result.get(id);
-        const title = typeof row.title === 'string' && row.title.trim() ? row.title.trim() : undefined;
-        const cwd =
-          typeof row.workspace_uris === 'string'
-            ? parseWorkspaceUriToPath(row.workspace_uris)
-            : undefined;
-        const statusStr = typeof row.status === 'string' ? row.status : '';
-        const running = statusStr === 'CASCADE_RUN_STATUS_RUNNING';
-        result.set(id, {
-          title: title || prev?.title,
-          cwd: cwd || prev?.cwd,
-          running: running || prev?.running,
-        });
+    const baseDir = path.join(os.homedir(), '.gemini', sub);
+
+    if (DatabaseSyncCtor) {
+      const dbPath = path.join(baseDir, 'conversation_summaries.db');
+      if (fs.existsSync(dbPath)) {
+        let db: SqliteDbLike | null = null;
+        try {
+          db = new DatabaseSyncCtor(dbPath, { readOnly: true });
+          let rows: Array<Record<string, unknown>> = [];
+          try {
+            rows = db
+              .prepare(
+                'SELECT conversation_id, title, workspace_uris, status, parent_conversation_id FROM conversation_summaries',
+              )
+              .all();
+          } catch {
+            rows = db
+              .prepare(
+                'SELECT conversation_id, title, workspace_uris, status FROM conversation_summaries',
+              )
+              .all();
+          }
+          for (const row of rows) {
+            const id = typeof row.conversation_id === 'string' ? row.conversation_id : '';
+            if (!id) continue;
+            const prev = result.get(id);
+            const title =
+              typeof row.title === 'string' && row.title.trim() ? row.title.trim() : undefined;
+            const cwd =
+              typeof row.workspace_uris === 'string'
+                ? parseWorkspaceUriToPath(row.workspace_uris)
+                : undefined;
+            const statusStr = typeof row.status === 'string' ? row.status : '';
+            const running = statusStr === 'CASCADE_RUN_STATUS_RUNNING';
+            const parentId =
+              typeof row.parent_conversation_id === 'string'
+                ? row.parent_conversation_id.trim()
+                : '';
+            result.set(id, {
+              title: title || prev?.title,
+              cwd: cwd || prev?.cwd,
+              running: running || prev?.running,
+              archived: prev?.archived,
+              isChildConversation: Boolean(parentId) || prev?.isChildConversation,
+            });
+          }
+
+          // Check archived flags indexed in conversations_fts if present
+          try {
+            const archivedRows = db
+              .prepare(
+                "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1 OR LOWER(CAST(archived AS TEXT)) = 'true'",
+              )
+              .all();
+            for (const row of archivedRows) {
+              const id = typeof row.conversation_id === 'string' ? row.conversation_id : '';
+              if (!id) continue;
+              const prev = result.get(id);
+              result.set(id, { ...prev, archived: true });
+            }
+          } catch {
+            // conversations_fts may not exist on older Antigravity installations
+          }
+        } catch {
+          // Ignore locked/missing table errors gracefully
+        } finally {
+          try {
+            db?.close();
+          } catch {
+            // ignore
+          }
+        }
       }
-    } catch {
-      // Ignore locked/missing table errors gracefully
-    } finally {
+    }
+
+    // Also inspect annotations/<conversation_id>.pbtxt where Antigravity persists `archived: true`
+    const annDir = path.join(baseDir, 'annotations');
+    if (fs.existsSync(annDir)) {
       try {
-        db?.close();
+        for (const entry of fs.readdirSync(annDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.pbtxt')) continue;
+          const id = entry.name.slice(0, -6);
+          if (!UUID_REGEX.test(id)) continue;
+          try {
+            const raw = fs.readFileSync(path.join(annDir, entry.name), 'utf8');
+            if (isAntigravityAnnotationArchived(raw)) {
+              const prev = result.get(id);
+              result.set(id, { ...prev, archived: true });
+            }
+          } catch {
+            // ignore single unreadable annotation file
+          }
+        }
       } catch {
-        // ignore
+        // ignore unreadable annotations directory
       }
     }
   }
@@ -559,9 +627,12 @@ export class AntigravityAdapter implements AgentAdapter {
     };
   }
 
-  async listSessions(limit = 100): Promise<SessionSummary[]> {
+  async listSessions(
+    limit = 100,
+    options?: { forceRemote?: boolean },
+  ): Promise<SessionSummary[]> {
     this.scanLocalSessions(Math.max(limit * 2, 100));
-    await this.scanAllRemoteHosts(Math.max(limit, 60), false);
+    await this.scanAllRemoteHosts(Math.max(limit, 60), Boolean(options?.forceRemote));
     return Array.from(this.sessions.values())
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, limit);
@@ -1328,9 +1399,19 @@ try {
     '  if not os.path.exists(p): continue',
     '  try:',
     '    con = sqlite3.connect("file:" + p + "?mode=ro", uri=True)',
-    '    for cid, title, uris, st in con.execute("SELECT conversation_id, title, workspace_uris, status FROM conversation_summaries"):',
+    '    try:',
+    '      rows = list(con.execute("SELECT conversation_id, title, workspace_uris, status, parent_conversation_id FROM conversation_summaries"))',
+    '    except Exception:',
+    '      rows = [(c, t, u, s, "") for c, t, u, s in con.execute("SELECT conversation_id, title, workspace_uris, status FROM conversation_summaries")]',
+    '    for cid, title, uris, st, parent_id in rows:',
     '      prev = out.get(cid) or {}',
-    '      out[cid] = {"title": (title or "").strip() or prev.get("title"), "workspaceUris": uris or prev.get("workspaceUris"), "status": st or prev.get("status")}',
+    '      out[cid] = {"title": (title or "").strip() or prev.get("title"), "workspaceUris": uris or prev.get("workspaceUris"), "status": st or prev.get("status"), "archived": prev.get("archived", False), "isChild": bool((parent_id or "").strip()) or prev.get("isChild", False)}',
+    '    try:',
+    '      for (cid,) in con.execute("SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1 OR LOWER(CAST(archived AS TEXT)) = \'true\'"):',
+    '        prev = out.get(cid) or {}',
+    '        prev["archived"] = True',
+    '        out[cid] = prev',
+    '    except Exception: pass',
     '    con.close()',
     '  except Exception: pass',
     'print(json.dumps(out, ensure_ascii=False))',
@@ -1338,6 +1419,23 @@ try {
   const raw = cp.execFileSync('python3', ['-c', py], { encoding: 'utf8', timeout: 4000 });
   Object.assign(summaryMap, JSON.parse(raw.trim() || '{}'));
 } catch {}
+for (const sub of ['antigravity-cli', 'antigravity']) {
+  const annDir = path.join(os.homedir(), '.gemini', sub, 'annotations');
+  if (!fs.existsSync(annDir)) continue;
+  try {
+    for (const entry of fs.readdirSync(annDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.pbtxt')) continue;
+      const cid = entry.name.slice(0, -6);
+      if (!UUID_RE.test(cid)) continue;
+      try {
+        const txt = fs.readFileSync(path.join(annDir, entry.name), 'utf8');
+        if (/(?:^|\\s)(?:is_)?archived\\s*:\\s*(?:true|1)(?:\\s|$)/i.test(txt)) {
+          summaryMap[cid] = Object.assign({}, summaryMap[cid], { archived: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
 const roots = [
   { dir: path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain'), origin: 'cli' },
   { dir: path.join(os.homedir(), '.gemini', 'antigravity', 'brain'), origin: 'desktop' },
@@ -1418,13 +1516,19 @@ process.stdout.write(JSON.stringify(out) + '\\n');
         }
       }
 
+      const validRemoteIds = new Set<string>();
       for (const item of items) {
         const publicId = encodeAntigravitySessionId(hostState.spec.alias, item.id);
+        if (item.summaryMeta?.archived || item.summaryMeta?.isChild) {
+          this.sessions.delete(publicId);
+          continue;
+        }
         const dbTitle = item.summaryMeta?.title?.trim() || undefined;
         const dbCwd = parseWorkspaceUriToPath(item.summaryMeta?.workspaceUris);
         const dbRunning = item.summaryMeta?.status === 'CASCADE_RUN_STATUS_RUNNING';
 
         if (item.unchanged && this.discovered.has(publicId)) {
+          validRemoteIds.add(publicId);
           const cur = this.sessions.get(publicId);
           if (cur) {
             this.sessions.set(publicId, {
@@ -1473,6 +1577,7 @@ process.stdout.write(JSON.stringify(out) + '\\n');
           continue;
         }
 
+        validRemoteIds.add(publicId);
         const existing = this.sessions.get(publicId);
         this.sessions.set(publicId, {
           ...enrichedSummary,
@@ -1483,6 +1588,15 @@ process.stdout.write(JSON.stringify(out) + '\\n');
                 ? 'running'
                 : 'idle',
         });
+      }
+
+      // Prune remote sessions that were archived or removed on the remote host
+      for (const [sid, sess] of Array.from(this.sessions.entries())) {
+        if (sess.remoteHost !== hostState.spec.alias) continue;
+        if (validRemoteIds.has(sid) || this.activeProcs.has(sid)) continue;
+        const { rawSessionId } = decodeAntigravitySessionId(sid);
+        if (rawSessionId.startsWith('agy-new-')) continue;
+        this.sessions.delete(sid);
       }
     } catch {
       // Ignore transient remote scan failure
@@ -1917,11 +2031,18 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
       }
     }
     const seen = new Set<string>();
+    const validLocalIds = new Set<string>();
 
     for (const item of candidates) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
-      if (seen.size > limit) break;
+      if (validLocalIds.size >= limit) break;
+
+      const dbMeta = summaryDbMap.get(item.id);
+      if (dbMeta?.archived || dbMeta?.isChildConversation) {
+        this.sessions.delete(item.id);
+        continue;
+      }
 
       const inspected = inspectAntigravityTranscript(
         item.transcriptPath,
@@ -1931,7 +2052,6 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
       );
       if (!inspected) continue;
 
-      const dbMeta = summaryDbMap.get(item.id);
       const enrichedSummary: SessionSummary = {
         ...inspected.summary,
         title: dbMeta?.title || inspected.summary.title,
@@ -1958,6 +2078,7 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
         continue;
       }
 
+      validLocalIds.add(item.id);
       const existing = this.sessions.get(item.id);
       this.sessions.set(item.id, {
         ...enrichedSummary,
@@ -1968,6 +2089,15 @@ process.stdout.write(JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, co
               ? 'running'
               : 'idle',
       });
+    }
+
+    // Prune local sessions that were archived or deleted since the previous scan
+    for (const [sid, sess] of Array.from(this.sessions.entries())) {
+      if (sess.remoteHost) continue;
+      if (validLocalIds.has(sid) || this.activeProcs.has(sid) || sid.startsWith('agy-new-')) {
+        continue;
+      }
+      this.sessions.delete(sid);
     }
   }
 }

@@ -183,4 +183,103 @@ describe('Bridge server & SessionHub E2E', () => {
     expect(unwatched).toEqual(['demo-welcome-session']);
     ws.close();
   });
+
+  it('auto-broadcasts session list changes in background and handles session.fork & structured error codes', async () => {
+    const demo = new DemoAdapter();
+    let sessionsSnapshot = await demo.listSessions();
+    let hideSession = false;
+    const origList = demo.listSessions.bind(demo);
+    demo.listSessions = async (limit) => {
+      const list = await origList(limit);
+      sessionsSnapshot = hideSession ? [] : list;
+      return sessionsSnapshot;
+    };
+    demo.forkSession = async (sessionId) => ({
+      id: `forked-${sessionId}`,
+      provider: 'demo',
+      title: 'Forked Demo',
+      cwd: process.cwd(),
+      status: 'idle',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      pendingInteractionCount: 0,
+    });
+    demo.sendPrompt = async () => {
+      const err = new Error('locked') as Error & { code?: string };
+      err.code = 'codex_writer_locked';
+      throw err;
+    };
+
+    const token = 'sync-fork-test-token';
+    const port = 14900 + Math.floor(Math.random() * 400);
+    hubHandle = new SessionHub({
+      token,
+      hostName: 'SyncPC',
+      defaultCwd: process.cwd(),
+      adapters: [demo],
+      sessionSyncIntervalMs: 40,
+    });
+    await hubHandle.start();
+    serverHandle = await startBridgeServer({
+      config: {
+        token,
+        hostName: 'SyncPC',
+        port,
+        defaultCwd: process.cwd(),
+        createdAt: new Date().toISOString(),
+      },
+      network: { ip: '127.0.0.1', mode: 'localhost', allLanIps: [] },
+      hub: hubHandle,
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise<void>((r) => ws.once('open', () => r()));
+    ws.send(JSON.stringify({ type: 'hello', token, protocolVersion: PROTOCOL_VERSION }));
+    await waitForMessage(ws, (m) => m.type === 'welcome');
+
+    // Initial list seeds fingerprint
+    ws.send(JSON.stringify({ type: 'sessions.list' }));
+    const initialList = await waitForMessage(ws, (m) => m.type === 'sessions.list.result');
+    expect(initialList.type === 'sessions.list.result' && initialList.sessions.length).toBe(1);
+
+    // Simulate desktop archiving -> background sync auto-broadcasts updated empty list
+    const autoSyncPromise = waitForMessage(
+      ws,
+      (m) => m.type === 'sessions.list.result' && m.sessions.length === 0,
+    );
+    hideSession = true;
+    const synced = await autoSyncPromise;
+    expect(synced.type === 'sessions.list.result' && synced.sessions).toEqual([]);
+
+    // Structured error code + provider/sessionId propagated on writer lock
+    const errPromise = waitForMessage(ws, (m) => m.type === 'error');
+    ws.send(
+      JSON.stringify({
+        type: 'prompt.send',
+        provider: 'demo',
+        sessionId: 'demo-welcome-session',
+        prompt: 'hello',
+      }),
+    );
+    const err = await errPromise;
+    expect(err.type === 'error' && err.code).toBe('codex_writer_locked');
+    expect(err.type === 'error' && err.provider).toBe('demo');
+    expect(err.type === 'error' && err.sessionId).toBe('demo-welcome-session');
+
+    // session.fork creates forked session and notifies client
+    const forkPromise = waitForMessage(ws, (m) => m.type === 'session.created');
+    ws.send(
+      JSON.stringify({
+        type: 'session.fork',
+        provider: 'demo',
+        sessionId: 'demo-welcome-session',
+        prompt: 'hello',
+      }),
+    );
+    const created = await forkPromise;
+    expect(created.type === 'session.created' && created.session.id).toBe(
+      'forked-demo-welcome-session',
+    );
+    ws.close();
+  });
 });

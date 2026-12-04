@@ -6,8 +6,11 @@ import {
   ChevronRight,
   FileText,
   Folder,
+  GitBranch,
   Image as ImageIcon,
   Layers,
+  Lock,
+  RefreshCw,
   SlidersHorizontal,
   Terminal,
   Wrench,
@@ -34,10 +37,18 @@ interface ChatViewProps {
   messages: ChatMessage[];
   pendingInteractions: InteractionRequest[];
   loadingHistory: boolean;
+  refreshingHistory?: boolean;
+  writerLocked?: boolean;
+  hasPendingLockedPrompt?: boolean;
+  forking?: boolean;
   cloudAsrAvailable: boolean;
   prefs: UserPreferences;
   onUpdatePrefs: (patch: Partial<UserPreferences>) => void;
   onBack: () => void;
+  onRefreshHistory?: () => void;
+  onRetryLocked?: () => void;
+  onForkSession?: () => void;
+  onDismissLock?: () => void;
   onSendText: (
     text: string,
     fromVoice: boolean,
@@ -240,10 +251,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
   messages,
   pendingInteractions,
   loadingHistory,
+  refreshingHistory = false,
+  writerLocked = false,
+  hasPendingLockedPrompt = false,
+  forking = false,
   cloudAsrAvailable,
   prefs,
   onUpdatePrefs,
   onBack,
+  onRefreshHistory,
+  onRetryLocked,
+  onForkSession,
+  onDismissLock,
   onSendText,
   onCancelTurn,
   onReplyInteraction,
@@ -384,6 +403,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
               {session.status === 'error' && '出错'}
               {session.status === 'idle' && '空闲'}
             </span>
+            {onRefreshHistory && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onRefreshHistory}
+                title="刷新当前会话"
+                aria-label="刷新当前会话"
+              >
+                <RefreshCw size={15} className={refreshingHistory ? 'ptr-icon spinning' : undefined} />
+              </button>
+            )}
             <div className="chat-options-anchor" ref={optionsMenuRef}>
               <button
                 type="button"
@@ -561,6 +591,55 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
         <div ref={bottomRef} />
       </div>
+
+      {writerLocked && session.provider === 'codex' && (
+        <div className="writer-lock-banner" role="alert">
+          <div className="writer-lock-top">
+            <div className="writer-lock-icon">
+              <Lock size={15} />
+            </div>
+            <div className="writer-lock-copy">
+              <strong>已在电脑端 Codex 中打开</strong>
+              <span>请先在电脑端关闭该会话后再重试，或直接创建聊天分支继续对话。</span>
+            </div>
+            {onDismissLock && (
+              <button
+                type="button"
+                className="icon-btn writer-lock-close"
+                onClick={onDismissLock}
+                aria-label="关闭提示"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+          <div className="writer-lock-actions">
+            {onRetryLocked && (
+              <button type="button" className="writer-lock-btn ghost" onClick={onRetryLocked}>
+                <RefreshCw size={13} />
+                <span>{hasPendingLockedPrompt ? '重试发送' : '重试'}</span>
+              </button>
+            )}
+            {onForkSession && (
+              <button
+                type="button"
+                className="writer-lock-btn primary"
+                onClick={onForkSession}
+                disabled={forking}
+              >
+                <GitBranch size={13} />
+                <span>
+                  {forking
+                    ? '正在创建分支...'
+                    : hasPendingLockedPrompt
+                      ? '创建分支并发送'
+                      : '创建聊天分支'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <VoiceComposer
         baseUrl={baseUrl}

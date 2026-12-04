@@ -6,6 +6,7 @@ import {
   decodeAntigravitySessionId,
   encodeAntigravitySessionId,
   inferProjectRootFromPath,
+  isAntigravityAnnotationArchived,
   parseAgyModelsOutput,
   parseAntigravityTranscriptMessages,
   parseWorkspaceUriToPath,
@@ -274,6 +275,14 @@ describe('Antigravity transcript parser', () => {
     expect(parseWorkspaceUriToPath('["file:///studio/alice/demo-repo"]')).toBe(
       '/studio/alice/demo-repo',
     );
+    expect(isAntigravityAnnotationArchived('title:"Demo"  archived:true')).toBe(true);
+    expect(isAntigravityAnnotationArchived('title:"Demo"\nis_archived: true\n')).toBe(true);
+    expect(isAntigravityAnnotationArchived('title:"Demo"  archived:false')).toBe(false);
+    expect(
+      isAntigravityAnnotationArchived(
+        'title:"App 客户端锁定问题"  last_user_view_time:{seconds:1796367637}',
+      ),
+    ).toBe(false);
   });
 });
 

@@ -15,6 +15,21 @@ class FakeAppServer extends EventEmitter {
   readonly stderr = new PassThrough();
   readonly loadedThreads = new Set<string>();
   readonly methodsCalled: string[] = [];
+  readonly listParams: Array<Record<string, unknown>> = [];
+  activeListThreads: Array<{ id: string; name?: string; cwd?: string; updatedAt?: number }> = [];
+  readThreadState: Record<
+    string,
+    {
+      id: string;
+      name?: string;
+      cwd?: string;
+      turns?: Array<{
+        id: string;
+        status?: string;
+        items?: Array<Record<string, unknown>>;
+      }>;
+    }
+  > = {};
   stdinEnded = false;
   killed = false;
 
@@ -108,6 +123,26 @@ class FakeAppServer extends EventEmitter {
       case 'thread/loaded/list':
         this.reply(id, { data: Array.from(this.loadedThreads), nextCursor: null });
         break;
+      case 'thread/list':
+        this.listParams.push(params);
+        this.reply(id, { data: this.activeListThreads });
+        break;
+      case 'thread/read': {
+        const tid = String(params.threadId || '');
+        const thread = this.readThreadState[tid] || { id: tid, cwd: '/tmp', turns: [] };
+        this.reply(id, { thread });
+        break;
+      }
+      case 'thread/fork': {
+        const forkedId = `forked-${String(params.threadId || 'x')}`;
+        this.loadedThreads.add(forkedId);
+        this.reply(id, {
+          thread: { id: forkedId, name: 'Forked Chat', cwd: '/tmp' },
+          model: 'gpt-5',
+          reasoningEffort: 'high',
+        });
+        break;
+      }
       default:
         this.reply(id, {});
     }
@@ -264,6 +299,180 @@ describe('CodexEndpoint writer-lock release', () => {
 
       await waitFor(() => spawned.length === 2 && spawned[0].stdinEnded);
       expect(spawned[0].loadedThreads.size).toBe(0);
+    } finally {
+      await endpoint.dispose();
+    }
+  });
+
+  it('requests non-archived threads and prunes archived sessions on listSessions', async () => {
+    const spawned: FakeAppServer[] = [];
+    const endpoint = new CodexEndpoint({
+      spawnFactory: () => {
+        const srv = new FakeAppServer();
+        srv.activeListThreads = [
+          { id: 'thr-keep', name: 'Active', cwd: '/repo', updatedAt: 1000 },
+          { id: 'thr-arch', name: 'To Archive', cwd: '/repo', updatedAt: 900 },
+        ];
+        spawned.push(srv);
+        return srv as unknown as ChildProcess;
+      },
+      events: null,
+    });
+
+    try {
+      const first = await endpoint.listSessions(50);
+      expect(first.map((s) => s.id)).toEqual(['thr-keep', 'thr-arch']);
+      expect(spawned[0].listParams[0]?.archived).toBe(false);
+
+      // Simulate archiving thr-arch in Codex Desktop
+      spawned[0].activeListThreads = [
+        { id: 'thr-keep', name: 'Active', cwd: '/repo', updatedAt: 1000 },
+      ];
+      const second = await endpoint.listSessions(50);
+      expect(second.map((s) => s.id)).toEqual(['thr-keep']);
+    } finally {
+      await endpoint.dispose();
+    }
+  });
+
+  it('keeps polling when an external desktop turn is inProgress and syncs completion, title rename, and message revert', async () => {
+    let srv!: FakeAppServer;
+    const sessionUpdates: Array<{ status: string; title: string }> = [];
+    const upsertedContents: string[] = [];
+    let historyReplacedCount = 0;
+
+    const endpoint = new CodexEndpoint({
+      spawnFactory: () => {
+        srv = new FakeAppServer();
+        srv.readThreadState['thr-ext'] = {
+          id: 'thr-ext',
+          name: 'Initial Title',
+          cwd: '/repo',
+          turns: [
+            {
+              id: 'turn-0',
+              status: 'completed',
+              items: [{ id: 'm0', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }],
+            },
+          ],
+        };
+        return srv as unknown as ChildProcess;
+      },
+      events: {
+        onStatusChange() {},
+        onSessionUpdated(s) {
+          sessionUpdates.push({ status: s.status, title: s.title });
+        },
+        onHistoryReplaced() {
+          historyReplacedCount += 1;
+        },
+        onMessageUpsert(_p, _sid, m) {
+          upsertedContents.push(m.content);
+        },
+        onMessageDelta() {},
+        onInteractionRequested() {},
+        onInteractionResolved() {},
+        onNotification() {},
+      },
+      pollIntervalMs: 30,
+    });
+
+    try {
+      await endpoint.ensureStarted();
+      endpoint.watchThread('thr-ext');
+      // Wait for initial seed poll
+      await waitFor(() => srv.methodsCalled.filter((m) => m === 'thread/read').length >= 1);
+
+      // 1. Desktop starts an inProgress turn -> must report running WITHOUT stopping future polls!
+      srv.readThreadState['thr-ext'] = {
+        id: 'thr-ext',
+        name: 'Renamed On Desktop',
+        cwd: '/repo',
+        turns: [
+          {
+            id: 'turn-0',
+            status: 'completed',
+            items: [{ id: 'm0', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }],
+          },
+          {
+            id: 'turn-ext-1',
+            status: 'inProgress',
+            items: [{ id: 'm1', type: 'userMessage', content: [{ type: 'text', text: 'desktop q' }] }],
+          },
+        ],
+      };
+
+      await waitFor(
+        () =>
+          sessionUpdates.some((u) => u.status === 'running' && u.title === 'Renamed On Desktop') &&
+          upsertedContents.includes('desktop q'),
+      );
+
+      // 2. Desktop completes the turn -> polling must still be alive and transition back to idle!
+      srv.readThreadState['thr-ext'] = {
+        id: 'thr-ext',
+        name: 'Renamed On Desktop',
+        cwd: '/repo',
+        turns: [
+          {
+            id: 'turn-0',
+            status: 'completed',
+            items: [{ id: 'm0', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }],
+          },
+          {
+            id: 'turn-ext-1',
+            status: 'completed',
+            items: [
+              { id: 'm1', type: 'userMessage', content: [{ type: 'text', text: 'desktop q' }] },
+              { id: 'm2', type: 'agentMessage', text: 'desktop answer' },
+            ],
+          },
+        ],
+      };
+
+      await waitFor(
+        () =>
+          upsertedContents.includes('desktop answer') &&
+          sessionUpdates[sessionUpdates.length - 1]?.status === 'idle',
+      );
+
+      // 3. Desktop reverts turn-ext-1 -> triggers full history replacement
+      srv.readThreadState['thr-ext'] = {
+        id: 'thr-ext',
+        name: 'Renamed On Desktop',
+        cwd: '/repo',
+        turns: [
+          {
+            id: 'turn-0',
+            status: 'completed',
+            items: [{ id: 'm0', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }],
+          },
+        ],
+      };
+
+      await waitFor(() => historyReplacedCount >= 1);
+    } finally {
+      await endpoint.dispose();
+    }
+  });
+
+  it('forks a thread via thread/fork and sends the queued prompt on the forked thread', async () => {
+    let srv!: FakeAppServer;
+    const endpoint = new CodexEndpoint({
+      spawnFactory: () => {
+        srv = new FakeAppServer();
+        return srv as unknown as ChildProcess;
+      },
+      events: null,
+    });
+
+    try {
+      await endpoint.ensureStarted();
+      const forked = await endpoint.forkSession('thr-locked', { prompt: 'continue from fork' });
+      expect(forked.id).toBe('forked-thr-locked');
+      expect(srv.methodsCalled).toContain('thread/fork');
+      expect(srv.methodsCalled).toContain('turn/start');
+      expect(forked.status).toBe('running');
     } finally {
       await endpoint.dispose();
     }

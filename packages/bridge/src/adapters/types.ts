@@ -17,6 +17,13 @@ export interface AdapterSessionHistory {
 export interface AdapterEvents {
   onStatusChange: (status: ProviderStatus) => void;
   onSessionUpdated: (session: SessionSummary) => void;
+  onHistoryReplaced?: (
+    provider: ProviderId,
+    sessionId: string,
+    session: SessionSummary,
+    messages: ChatMessage[],
+    pendingInteractions: InteractionRequest[],
+  ) => void;
   onMessageUpsert: (provider: ProviderId, sessionId: string, message: ChatMessage) => void;
   onMessageDelta: (
     provider: ProviderId,
@@ -45,7 +52,7 @@ export interface AgentAdapter {
   dispose(): Promise<void>;
   getStatus(): ProviderStatus;
 
-  listSessions(limit?: number): Promise<SessionSummary[]>;
+  listSessions(limit?: number, options?: { forceRemote?: boolean }): Promise<SessionSummary[]>;
   getHistory(sessionId: string): Promise<AdapterSessionHistory>;
   createSession(options: {
     cwd?: string;
@@ -54,6 +61,10 @@ export interface AgentAdapter {
     model?: string;
     reasoningEffort?: string;
   }): Promise<SessionSummary>;
+  forkSession?(
+    sessionId: string,
+    options?: { prompt?: string; attachments?: MessageAttachment[] },
+  ): Promise<SessionSummary>;
   sendPrompt(
     sessionId: string,
     prompt: string,

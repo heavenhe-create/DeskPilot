@@ -37,6 +37,7 @@ interface SessionListProps {
   groupMode: GroupMode;
   onChangeGroupMode: (mode: GroupMode) => void;
   onSelectSession: (session: SessionSummary) => void;
+  refreshing?: boolean;
   onRefresh: () => void;
   onCreateSession: (
     provider: ProviderId,
@@ -224,6 +225,7 @@ export const SessionList: React.FC<SessionListProps> = ({
   groupMode,
   onChangeGroupMode,
   onSelectSession,
+  refreshing = false,
   onRefresh,
   onCreateSession,
   onOpenSettings,
@@ -235,9 +237,89 @@ export const SessionList: React.FC<SessionListProps> = ({
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [pullDistance, setPullDistance] = useState(0);
+  const [isPulling, setIsPulling] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; active: boolean; locked: boolean }>({
+    x: 0,
+    y: 0,
+    active: false,
+    locked: false,
+  });
+  const pullDistanceRef = useRef(0);
+  pullDistanceRef.current = pullDistance;
+  const refreshingRef = useRef(refreshing);
+  refreshingRef.current = refreshing;
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+
+  const PULL_THRESHOLD = 56;
+  const MAX_PULL = 84;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (refreshingRef.current || e.touches.length !== 1) return;
+      if (el.scrollTop > 1) return;
+      const t = e.touches[0];
+      touchStartRef.current = { x: t.clientX, y: t.clientY, active: true, locked: false };
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      const state = touchStartRef.current;
+      if (!state.active || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dy = t.clientY - state.y;
+      const dx = t.clientX - state.x;
+
+      if (!state.locked) {
+        if (dy <= 0 || el.scrollTop > 1 || Math.abs(dx) > dy) {
+          state.active = false;
+          return;
+        }
+        if (dy > 8 && dy > Math.abs(dx) * 1.2) {
+          state.locked = true;
+          setIsPulling(true);
+        } else {
+          return;
+        }
+      }
+
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+      const damped = Math.min(MAX_PULL, Math.round(Math.pow(Math.max(0, dy), 0.85) * 1.6));
+      setPullDistance(damped);
+    };
+
+    const finishPull = () => {
+      const state = touchStartRef.current;
+      if (!state.active && !state.locked) return;
+      const shouldRefresh = state.locked && pullDistanceRef.current >= PULL_THRESHOLD;
+      touchStartRef.current = { x: 0, y: 0, active: false, locked: false };
+      setIsPulling(false);
+      setPullDistance(0);
+      if (shouldRefresh && !refreshingRef.current) {
+        onRefreshRef.current();
+      }
+    };
+
+    el.addEventListener('touchstart', handleTouchStart, { passive: true });
+    el.addEventListener('touchmove', handleTouchMove, { passive: false });
+    el.addEventListener('touchend', finishPull, { passive: true });
+    el.addEventListener('touchcancel', finishPull, { passive: true });
+    return () => {
+      el.removeEventListener('touchstart', handleTouchStart);
+      el.removeEventListener('touchmove', handleTouchMove);
+      el.removeEventListener('touchend', finishPull);
+      el.removeEventListener('touchcancel', finishPull);
+    };
+  }, []);
 
   const availableProviders = useMemo(
     () => providers.filter((p) => p.available),
@@ -681,7 +763,36 @@ export const SessionList: React.FC<SessionListProps> = ({
         )}
       </header>
 
-      <div className="session-scroll">
+      <div className="session-scroll" ref={scrollRef}>
+        <div
+          className={`ptr-indicator ${isPulling ? 'pulling' : ''} ${refreshing ? 'refreshing' : ''} ${
+            pullDistance >= PULL_THRESHOLD ? 'ready' : ''
+          }`}
+          style={{
+            height: refreshing ? 40 : pullDistance,
+            opacity: refreshing ? 1 : Math.min(1, pullDistance / (PULL_THRESHOLD * 0.7)),
+          }}
+          aria-live="polite"
+        >
+          <div className="ptr-inner">
+            <RefreshCw
+              size={14}
+              className={`ptr-icon ${refreshing ? 'spinning' : ''}`}
+              style={
+                refreshing
+                  ? undefined
+                  : { transform: `rotate(${Math.min(180, (pullDistance / PULL_THRESHOLD) * 180)}deg)` }
+              }
+            />
+            <span>
+              {refreshing
+                ? '正在同步最新会话...'
+                : pullDistance >= PULL_THRESHOLD
+                  ? '释放立即刷新'
+                  : '下拉刷新会话列表'}
+            </span>
+          </div>
+        </div>
         {filteredSessions.length === 0 ? (
           <div className="empty-state">
             <Terminal size={28} />
@@ -834,8 +945,8 @@ export const SessionList: React.FC<SessionListProps> = ({
                     setDrawerOpen(false);
                   }}
                 >
-                  <RefreshCw size={13} />
-                  <span>刷新列表</span>
+                  <RefreshCw size={13} className={refreshing ? 'ptr-icon spinning' : undefined} />
+                  <span>{refreshing ? '同步中...' : '刷新列表'}</span>
                 </button>
                 <button
                   type="button"

@@ -51,6 +51,14 @@ export type ClientMessage =
       reasoningEffort?: string;
     }
   | {
+      type: 'session.fork';
+      requestId?: string;
+      provider: ProviderId;
+      sessionId: string;
+      prompt?: string;
+      attachments?: MessageAttachment[];
+    }
+  | {
       type: 'prompt.send';
       requestId?: string;
       provider: ProviderId;
@@ -95,6 +103,8 @@ export type ServerMessage =
       requestId?: string;
       code: string;
       message: string;
+      provider?: ProviderId;
+      sessionId?: string;
     }
   | {
       type: 'ack';

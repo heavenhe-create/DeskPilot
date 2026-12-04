@@ -118,6 +118,7 @@ interface CodexWatcherState {
   inFlight: boolean;
   signatures: Map<string, string>;
   lastStatus?: SessionStatus;
+  lastTitle?: string;
 }
 
 export interface CodexSshHostSpec {
@@ -200,6 +201,7 @@ export class CodexEndpoint {
   private readonly events: AdapterEvents | null;
   private readonly releaseLockDelayMs: number;
   private readonly recycleDelayMs: number;
+  private readonly pollIntervalMs: number;
 
   private proc: ChildProcess | null = null;
   private connected = false;
@@ -230,6 +232,7 @@ export class CodexEndpoint {
     events: AdapterEvents | null;
     releaseLockDelayMs?: number;
     recycleDelayMs?: number;
+    pollIntervalMs?: number;
   }) {
     this.remoteHost = options.remoteHost;
     this.key = options.remoteHost ? `ssh-${options.remoteHost}` : 'local';
@@ -237,6 +240,7 @@ export class CodexEndpoint {
     this.events = options.events;
     this.releaseLockDelayMs = options.releaseLockDelayMs ?? 1000;
     this.recycleDelayMs = options.recycleDelayMs ?? 250;
+    this.pollIntervalMs = options.pollIntervalMs ?? 1500;
   }
 
   get isConnected(): boolean {
@@ -309,16 +313,25 @@ export class CodexEndpoint {
     await this.ensureStarted();
     const res = (await this.rpc('thread/list', {
       limit,
+      archived: false,
       sortKey: 'updated_at',
       sortDirection: 'desc',
     })) as { data?: CodexThreadRaw[] };
 
+    const activeRawIds = new Set<string>();
     const byId = new Map<string, SessionSummary>();
     for (const t of res?.data || []) {
+      activeRawIds.add(t.id);
       const summary = this.upsertThreadSummary(t);
       const prev = byId.get(summary.id);
       if (!prev || summary.updatedAt >= prev.updatedAt) {
         byId.set(summary.id, summary);
+      }
+    }
+    // Prune archived/deleted threads from local cache
+    for (const rawId of Array.from(this.sessions.keys())) {
+      if (!activeRawIds.has(rawId) && !this.activeTurns.has(rawId)) {
+        this.sessions.delete(rawId);
       }
     }
     return Array.from(byId.values());
@@ -335,10 +348,13 @@ export class CodexEndpoint {
     const summary = this.upsertThreadSummary(thread);
     const publicId = summary.id;
     const messages: ChatMessage[] = [];
+    let hasInProgressTurn = false;
 
     for (const turn of thread.turns || []) {
       if (turn.status === 'inProgress') {
-        this.activeTurns.set(rawThreadId, turn.id);
+        hasInProgressTurn = true;
+        // Do NOT add external desktop-owned turns to `this.activeTurns`,
+        // otherwise `pollWatchedThread` would stop polling and freeze on "running".
         summary.activeTurnId = turn.id;
         summary.status = this.hasPendingApproval(rawThreadId) ? 'waiting_approval' : 'running';
       }
@@ -347,6 +363,14 @@ export class CodexEndpoint {
         if (msg) messages.push(msg);
       }
     }
+
+    if (!hasInProgressTurn && !this.activeTurns.has(rawThreadId) && !this.hasPendingApproval(rawThreadId)) {
+      summary.activeTurnId = undefined;
+      if (summary.status === 'running') {
+        summary.status = 'idle';
+      }
+    }
+    this.sessions.set(rawThreadId, summary);
 
     const pending = this.getPendingInteractionsForThread(rawThreadId);
     summary.pendingInteractionCount = pending.length;
@@ -394,6 +418,53 @@ export class CodexEndpoint {
         this.scheduleThreadLockRelease(res.thread.id);
       }
       return this.sessions.get(res.thread.id) || summary;
+    } finally {
+      this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
+    }
+  }
+
+  async forkSession(
+    rawThreadId: string,
+    options?: { prompt?: string; attachments?: MessageAttachment[] },
+  ): Promise<SessionSummary> {
+    this.inFlightWrites += 1;
+    this.cancelScheduledRecycle();
+    try {
+      await this.ensureStarted();
+      const res = (await this.rpc('thread/fork', {
+        threadId: rawThreadId,
+        excludeTurns: true,
+        approvalPolicy: 'on-request',
+      })) as { thread: CodexThreadRaw; model?: string; reasoningEffort?: string | null };
+
+      const forkedId = res.thread.id;
+      const inheritedModel = this.preferredModel.get(rawThreadId) || res.model || res.thread.model || undefined;
+      const inheritedEffort =
+        this.preferredEffort.get(rawThreadId) ||
+        res.reasoningEffort ||
+        res.thread.reasoningEffort ||
+        undefined;
+      if (inheritedModel) this.preferredModel.set(forkedId, inheritedModel);
+      if (inheritedEffort) this.preferredEffort.set(forkedId, inheritedEffort);
+
+      const sourceSession = this.sessions.get(rawThreadId);
+      const summary = this.upsertThreadSummary({
+        ...res.thread,
+        name: res.thread.name || sourceSession?.title || null,
+        cwd: res.thread.cwd || sourceSession?.cwd,
+        model: inheritedModel || null,
+        reasoningEffort: inheritedEffort || null,
+      });
+      this.resumedThreads.add(forkedId);
+      this.threadsHoldingLock.add(forkedId);
+
+      const hasPrompt = Boolean(options?.prompt?.trim() || options?.attachments?.length);
+      if (hasPrompt) {
+        await this.sendPrompt(forkedId, options?.prompt || '', options?.attachments);
+      } else {
+        this.scheduleThreadLockRelease(forkedId);
+      }
+      return this.sessions.get(forkedId) || summary;
     } finally {
       this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
     }
@@ -715,11 +786,13 @@ export class CodexEndpoint {
 
   watchThread(rawThreadId: string): void {
     if (this.watchers.has(rawThreadId)) return;
+    const existing = this.sessions.get(rawThreadId);
     const state: CodexWatcherState = {
-      timer: setInterval(() => void this.pollWatchedThread(rawThreadId), 1500),
+      timer: setInterval(() => void this.pollWatchedThread(rawThreadId), this.pollIntervalMs),
       inFlight: false,
       signatures: new Map(),
-      lastStatus: this.sessions.get(rawThreadId)?.status,
+      lastStatus: existing?.status,
+      lastTitle: existing?.title,
     };
     this.watchers.set(rawThreadId, state);
   }
@@ -749,19 +822,49 @@ export class CodexEndpoint {
       const isInitialSeed = state.signatures.size === 0;
       let changedAny = false;
 
-      for (const msg of history.messages) {
-        const sig = `${msg.role}:${msg.content.length}:${msg.content.slice(-48)}:${msg.tool?.status || ''}:${msg.attachments?.length || 0}`;
-        if (state.signatures.get(msg.id) !== sig) {
-          state.signatures.set(msg.id, sig);
-          if (!isInitialSeed) {
-            changedAny = true;
-            this.events?.onMessageUpsert('codex', history.session.id, msg);
+      const currentIds = new Set(history.messages.map((m) => m.id));
+      let hadRemovedMessage = false;
+      if (!isInitialSeed) {
+        for (const prevId of state.signatures.keys()) {
+          if (!currentIds.has(prevId)) {
+            hadRemovedMessage = true;
+            break;
           }
         }
       }
 
-      if (changedAny || state.lastStatus !== history.session.status) {
+      if (hadRemovedMessage) {
+        state.signatures.clear();
+        for (const msg of history.messages) {
+          const sig = `${msg.role}:${msg.content.length}:${msg.content.slice(-48)}:${msg.tool?.status || ''}:${msg.attachments?.length || 0}`;
+          state.signatures.set(msg.id, sig);
+        }
+        changedAny = true;
+        this.events?.onHistoryReplaced?.(
+          'codex',
+          history.session.id,
+          history.session,
+          history.messages,
+          history.pendingInteractions,
+        );
+      } else {
+        for (const msg of history.messages) {
+          const sig = `${msg.role}:${msg.content.length}:${msg.content.slice(-48)}:${msg.tool?.status || ''}:${msg.attachments?.length || 0}`;
+          if (state.signatures.get(msg.id) !== sig) {
+            state.signatures.set(msg.id, sig);
+            if (!isInitialSeed) {
+              changedAny = true;
+              this.events?.onMessageUpsert('codex', history.session.id, msg);
+            }
+          }
+        }
+      }
+
+      const statusChanged = state.lastStatus !== history.session.status;
+      const titleChanged = state.lastTitle !== history.session.title;
+      if (changedAny || statusChanged || titleChanged) {
         state.lastStatus = history.session.status;
+        state.lastTitle = history.session.title;
         this.events?.onSessionUpdated(history.session);
       }
     } catch {
@@ -1051,6 +1154,16 @@ export class CodexEndpoint {
           const updated = { ...existing, title: p.threadName.trim(), updatedAt: Date.now() };
           this.sessions.set(rawThreadId, updated);
           this.events?.onSessionUpdated(updated);
+        }
+        break;
+      }
+      case 'thread/archived':
+      case 'thread/deleted': {
+        const rawThreadId = String(p.threadId || '');
+        if (rawThreadId) {
+          this.sessions.delete(rawThreadId);
+          this.resumedThreads.delete(rawThreadId);
+          this.threadsHoldingLock.delete(rawThreadId);
         }
         break;
       }
@@ -1634,6 +1747,14 @@ export class CodexAdapter implements AgentAdapter {
     return this.localEndpoint.createSession(options);
   }
 
+  async forkSession(
+    sessionId: string,
+    options?: { prompt?: string; attachments?: MessageAttachment[] },
+  ): Promise<SessionSummary> {
+    const { endpoint, rawThreadId } = this.resolveEndpointForSession(sessionId);
+    return endpoint.forkSession(rawThreadId, options);
+  }
+
   async sendPrompt(
     sessionId: string,
     prompt: string,
@@ -1706,13 +1827,23 @@ export class CodexAdapter implements AgentAdapter {
 export function formatCodexSendError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : String(err);
   if (/already has an active writer/i.test(raw)) {
-    return new Error('会话被电脑端 Codex 占用，请彻底退出电脑端 Codex 后重试，或新建会话。');
+    const wrapped = new Error(
+      '会话被电脑端 Codex 占用，可关闭电脑端后重试，或点击「创建聊天分支」继续。',
+    ) as Error & { code?: string };
+    wrapped.code = 'codex_writer_locked';
+    return wrapped;
   }
   if (/is archived/i.test(raw)) {
-    return new Error('该会话已归档，请取消归档或新建会话。');
+    const wrapped = new Error('该会话已归档，请取消归档或新建会话。') as Error & { code?: string };
+    wrapped.code = 'codex_archived';
+    return wrapped;
   }
   if (/already has an active turn/i.test(raw)) {
-    return new Error('当前会话仍在执行中，请稍候或先点击停止。');
+    const wrapped = new Error('当前会话仍在执行中，请稍候或先点击停止。') as Error & {
+      code?: string;
+    };
+    wrapped.code = 'codex_active_turn';
+    return wrapped;
   }
   return err instanceof Error ? err : new Error(raw);
 }
