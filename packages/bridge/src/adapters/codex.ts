@@ -193,19 +193,27 @@ export function discoverCodexSshHosts(extraHosts: string[] = []): CodexSshHostSp
 /**
  * Manages a single `codex app-server` JSON-RPC v2 process — either local or over SSH stdio.
  */
-class CodexEndpoint {
+export class CodexEndpoint {
   readonly remoteHost?: string;
   readonly key: string;
   private readonly spawnFactory: () => ChildProcess;
   private readonly events: AdapterEvents | null;
+  private readonly releaseLockDelayMs: number;
+  private readonly recycleDelayMs: number;
 
   private proc: ChildProcess | null = null;
   private connected = false;
   private disposed = false;
+  private recycling = false;
+  private inFlightWrites = 0;
   private nextRpcId = 1;
   private readonly pendingRpc = new Map<number, PendingRpc>();
   private readonly resumedThreads = new Set<string>();
+  private readonly threadsHoldingLock = new Set<string>();
+  private readonly closingProcs = new Set<ChildProcess>();
   private readonly releaseLockTimers = new Map<string, NodeJS.Timeout>();
+  private recycleTimer: NodeJS.Timeout | null = null;
+  private recyclePromise: Promise<void> | null = null;
   private readonly sessions = new Map<string, SessionSummary>();
   private readonly preferredModel = new Map<string, string>();
   private readonly preferredEffort = new Map<string, string>();
@@ -220,15 +228,19 @@ class CodexEndpoint {
     remoteHost?: string;
     spawnFactory: () => ChildProcess;
     events: AdapterEvents | null;
+    releaseLockDelayMs?: number;
+    recycleDelayMs?: number;
   }) {
     this.remoteHost = options.remoteHost;
     this.key = options.remoteHost ? `ssh-${options.remoteHost}` : 'local';
     this.spawnFactory = options.spawnFactory;
     this.events = options.events;
+    this.releaseLockDelayMs = options.releaseLockDelayMs ?? 1000;
+    this.recycleDelayMs = options.recycleDelayMs ?? 250;
   }
 
   get isConnected(): boolean {
-    return this.connected;
+    return this.connected || this.recycling;
   }
 
   get errorReason(): string | undefined {
@@ -244,6 +256,9 @@ class CodexEndpoint {
   }
 
   async ensureStarted(): Promise<void> {
+    if (this.recyclePromise) {
+      await this.recyclePromise;
+    }
     if (this.connected && this.proc) return;
     if (this.startPromise) return this.startPromise;
 
@@ -256,6 +271,7 @@ class CodexEndpoint {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.connected = false;
+    this.recycling = false;
     for (const rawId of Array.from(this.watchers.keys())) {
       this.unwatchThread(rawId);
     }
@@ -263,19 +279,29 @@ class CodexEndpoint {
       clearTimeout(t);
     }
     this.releaseLockTimers.clear();
+    this.cancelScheduledRecycle();
     for (const [, p] of this.pendingRpc) {
       clearTimeout(p.timer);
       p.reject(new Error(`Codex endpoint (${this.key}) disposed`));
     }
     this.pendingRpc.clear();
     this.pendingInteractions.clear();
+    this.resumedThreads.clear();
+    this.threadsHoldingLock.clear();
     if (this.proc) {
+      const procToClose = this.proc;
+      this.closingProcs.add(procToClose);
+      this.proc = null;
       try {
-        this.proc.kill();
+        procToClose.stdin?.end();
       } catch {
         // ignore
       }
-      this.proc = null;
+      try {
+        procToClose.kill();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -337,31 +363,40 @@ class CodexEndpoint {
     model?: string;
     reasoningEffort?: string;
   }): Promise<SessionSummary> {
-    await this.ensureStarted();
-    const res = (await this.rpc('thread/start', {
-      cwd: options.cwd || (this.remoteHost ? null : process.cwd()),
-      model: options.model || null,
-      approvalPolicy: 'on-request',
-    })) as { thread: CodexThreadRaw };
+    this.inFlightWrites += 1;
+    this.cancelScheduledRecycle();
+    try {
+      await this.ensureStarted();
+      const res = (await this.rpc('thread/start', {
+        cwd: options.cwd || (this.remoteHost ? null : process.cwd()),
+        model: options.model || null,
+        approvalPolicy: 'on-request',
+      })) as { thread: CodexThreadRaw };
 
-    if (options.model) {
-      this.preferredModel.set(res.thread.id, options.model);
-    }
-    if (options.reasoningEffort) {
-      this.preferredEffort.set(res.thread.id, options.reasoningEffort);
-    }
+      if (options.model) {
+        this.preferredModel.set(res.thread.id, options.model);
+      }
+      if (options.reasoningEffort) {
+        this.preferredEffort.set(res.thread.id, options.reasoningEffort);
+      }
 
-    const summary = this.upsertThreadSummary({
-      ...res.thread,
-      model: res.thread.model || options.model || null,
-      reasoningEffort: res.thread.reasoningEffort || options.reasoningEffort || null,
-    });
-    this.resumedThreads.add(res.thread.id);
+      const summary = this.upsertThreadSummary({
+        ...res.thread,
+        model: res.thread.model || options.model || null,
+        reasoningEffort: res.thread.reasoningEffort || options.reasoningEffort || null,
+      });
+      this.resumedThreads.add(res.thread.id);
+      this.threadsHoldingLock.add(res.thread.id);
 
-    if (options.prompt?.trim()) {
-      await this.sendPrompt(res.thread.id, options.prompt.trim());
+      if (options.prompt?.trim()) {
+        await this.sendPrompt(res.thread.id, options.prompt.trim());
+      } else {
+        this.scheduleThreadLockRelease(res.thread.id);
+      }
+      return this.sessions.get(res.thread.id) || summary;
+    } finally {
+      this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
     }
-    return this.sessions.get(res.thread.id) || summary;
   }
 
   private cancelScheduledLockRelease(rawThreadId: string): void {
@@ -372,29 +407,159 @@ class CodexEndpoint {
     }
   }
 
+  private cancelScheduledRecycle(): void {
+    if (this.recycleTimer) {
+      clearTimeout(this.recycleTimer);
+      this.recycleTimer = null;
+    }
+  }
+
   /**
-   * Politely unloads an idle thread from our app-server shortly after a turn finishes
-   * so the per-thread writer lock is released for Codex Desktop / other local CLIs.
+   * Releases the per-thread writer lock shortly after a turn finishes so Codex Desktop
+   * and other local CLIs can resume the thread without hitting an active-writer lock.
+   *
+   * First sends `thread/unsubscribe`; if `codex app-server` still keeps the thread
+   * loaded (current Codex versions retain loaded threads & file locks during an
+   * internal inactivity grace period), gracefully recycles the idle `app-server`
+   * process via stdin EOF (`op=Shutdown`) and respawns a clean lock-free standby.
    */
   private scheduleThreadLockRelease(rawThreadId: string): void {
     this.cancelScheduledLockRelease(rawThreadId);
-    if (!this.resumedThreads.has(rawThreadId)) return;
+    if (!this.resumedThreads.has(rawThreadId) && !this.threadsHoldingLock.has(rawThreadId)) return;
     const timer = setTimeout(() => {
       this.releaseLockTimers.delete(rawThreadId);
       if (
+        this.disposed ||
         !this.connected ||
+        this.inFlightWrites > 0 ||
         this.activeTurns.has(rawThreadId) ||
-        this.hasPendingApproval(rawThreadId) ||
-        !this.resumedThreads.has(rawThreadId)
+        this.hasPendingApproval(rawThreadId)
       ) {
         return;
       }
-      this.resumedThreads.delete(rawThreadId);
-      void this.rpc('thread/unsubscribe', { threadId: rawThreadId }, 5_000).catch(() => {
-        // Older Codex versions or already-unloaded threads may reject; safe to ignore.
-      });
-    }, 1500);
+      void this.releaseThreadLock(rawThreadId);
+    }, this.releaseLockDelayMs);
     this.releaseLockTimers.set(rawThreadId, timer);
+  }
+
+  private async releaseThreadLock(rawThreadId: string): Promise<void> {
+    if (this.resumedThreads.has(rawThreadId)) {
+      this.resumedThreads.delete(rawThreadId);
+      try {
+        await this.rpc('thread/unsubscribe', { threadId: rawThreadId }, 5_000);
+      } catch {
+        // Older Codex versions or already-unloaded threads may reject; safe to ignore.
+      }
+    }
+
+    if (this.connected && !this.disposed && this.threadsHoldingLock.size > 0) {
+      try {
+        const loaded = (await this.rpc('thread/loaded/list', {}, 4_000)) as { data?: string[] };
+        const loadedSet = new Set(loaded?.data || []);
+        for (const tid of Array.from(this.threadsHoldingLock)) {
+          if (!loadedSet.has(tid)) {
+            this.threadsHoldingLock.delete(tid);
+          }
+        }
+      } catch {
+        // If thread/loaded/list is unavailable, assume threadsHoldingLock still require recycle.
+      }
+    }
+
+    if (this.threadsHoldingLock.size > 0) {
+      this.scheduleIdleRecycle(this.recycleDelayMs);
+    }
+  }
+
+  private scheduleIdleRecycle(delayMs = this.recycleDelayMs): void {
+    this.cancelScheduledRecycle();
+    if (this.disposed || this.threadsHoldingLock.size === 0) return;
+    this.recycleTimer = setTimeout(() => {
+      this.recycleTimer = null;
+      void this.maybeRecycleIdleProcess();
+    }, delayMs);
+  }
+
+  private async maybeRecycleIdleProcess(): Promise<void> {
+    if (
+      this.disposed ||
+      this.recycling ||
+      !this.connected ||
+      !this.proc ||
+      this.threadsHoldingLock.size === 0
+    ) {
+      return;
+    }
+    if (
+      this.activeTurns.size > 0 ||
+      this.pendingInteractions.size > 0 ||
+      this.inFlightWrites > 0
+    ) {
+      return;
+    }
+    // Defer briefly if a read RPC (thread/read, thread/list) is mid-flight.
+    if (this.pendingRpc.size > 0) {
+      this.scheduleIdleRecycle(Math.max(200, this.recycleDelayMs));
+      return;
+    }
+
+    this.recyclePromise = this.performProcessRecycle().finally(() => {
+      this.recyclePromise = null;
+    });
+    await this.recyclePromise;
+  }
+
+  private async performProcessRecycle(): Promise<void> {
+    const oldProc = this.proc;
+    if (!oldProc || this.disposed) return;
+
+    this.recycling = true;
+    this.closingProcs.add(oldProc);
+    this.proc = null;
+    this.connected = false;
+    this.resumedThreads.clear();
+    this.threadsHoldingLock.clear();
+
+    try {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(killTimer);
+          resolve();
+        };
+        const killTimer = setTimeout(() => {
+          try {
+            oldProc.kill();
+          } catch {
+            // ignore
+          }
+          finish();
+        }, 1500);
+        oldProc.once('exit', finish);
+        try {
+          oldProc.stdin?.end();
+        } catch {
+          try {
+            oldProc.kill();
+          } catch {
+            // ignore
+          }
+          finish();
+        }
+      });
+
+      if (!this.disposed) {
+        await this.startAppServer();
+      }
+    } catch (err) {
+      if (!this.disposed) {
+        this.lastError = `codex (${this.key}) 释放锁后重连失败: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } finally {
+      this.recycling = false;
+    }
   }
 
   private async ensureThreadResumed(rawThreadId: string): Promise<void> {
@@ -409,12 +574,14 @@ class CodexEndpoint {
     try {
       await doResume();
       this.resumedThreads.add(rawThreadId);
+      this.threadsHoldingLock.add(rawThreadId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/is closing/i.test(msg)) {
         await new Promise((resolve) => setTimeout(resolve, 450));
         await doResume();
         this.resumedThreads.add(rawThreadId);
+        this.threadsHoldingLock.add(rawThreadId);
         return;
       }
       throw err;
@@ -426,74 +593,83 @@ class CodexEndpoint {
     prompt: string,
     attachments?: MessageAttachment[],
   ): Promise<void> {
-    await this.ensureStarted();
+    this.inFlightWrites += 1;
     this.cancelScheduledLockRelease(rawThreadId);
-
-    const validAttachments = attachments || [];
-    const visionImages = validAttachments.filter(
-      (att) => att.kind === 'image' && isVisionImageAttachment(att.mimeType, att.name),
-    );
-    const otherFiles = validAttachments.filter(
-      (att) => !(att.kind === 'image' && isVisionImageAttachment(att.mimeType, att.name)),
-    );
-
-    const textForTurn = buildPromptWithAttachments(prompt, otherFiles);
-    const input: Array<Record<string, unknown>> = [];
-    if (textForTurn) {
-      input.push({ type: 'text', text: textForTurn, text_elements: [] });
-    }
-    for (const img of visionImages) {
-      input.push({ type: 'localImage', path: img.path });
-    }
-    if (input.length === 0) return;
-
-    const turnParams: Record<string, unknown> = {
-      threadId: rawThreadId,
-      input,
-    };
-    const desiredModel = this.preferredModel.get(rawThreadId);
-    const desiredEffort = this.preferredEffort.get(rawThreadId);
-    if (desiredModel) turnParams.model = desiredModel;
-    if (desiredEffort) turnParams.effort = desiredEffort;
-
-    let res: { turn?: CodexTurnRaw };
+    this.cancelScheduledRecycle();
     try {
-      await this.ensureThreadResumed(rawThreadId);
-      try {
-        res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
-      } catch (startErr) {
-        const startMsg = startErr instanceof Error ? startErr.message : String(startErr);
-        if (/thread not (found|loaded)/i.test(startMsg)) {
-          this.resumedThreads.delete(rawThreadId);
-          await this.ensureThreadResumed(rawThreadId);
-          res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
-        } else {
-          throw startErr;
-        }
+      await this.ensureStarted();
+
+      const validAttachments = attachments || [];
+      const visionImages = validAttachments.filter(
+        (att) => att.kind === 'image' && isVisionImageAttachment(att.mimeType, att.name),
+      );
+      const otherFiles = validAttachments.filter(
+        (att) => !(att.kind === 'image' && isVisionImageAttachment(att.mimeType, att.name)),
+      );
+
+      const textForTurn = buildPromptWithAttachments(prompt, otherFiles);
+      const input: Array<Record<string, unknown>> = [];
+      if (textForTurn) {
+        input.push({ type: 'text', text: textForTurn, text_elements: [] });
       }
-    } catch (err) {
-      throw formatCodexSendError(err);
-    }
+      for (const img of visionImages) {
+        input.push({ type: 'localImage', path: img.path });
+      }
+      if (input.length === 0) return;
 
-    if (res?.turn?.id) {
-      this.activeTurns.set(rawThreadId, res.turn.id);
-    }
-
-    const titleFallback = prompt.trim() || validAttachments[0]?.name || '附件消息';
-    const existing = this.sessions.get(rawThreadId);
-    if (existing) {
-      const updated: SessionSummary = {
-        ...existing,
-        status: 'running',
-        activeTurnId: res?.turn?.id || existing.activeTurnId,
-        updatedAt: Date.now(),
-        title:
-          existing.title === '新会话' || !existing.title
-            ? titleFallback.slice(0, 60)
-            : existing.title,
+      const turnParams: Record<string, unknown> = {
+        threadId: rawThreadId,
+        input,
       };
-      this.sessions.set(rawThreadId, updated);
-      this.events?.onSessionUpdated(updated);
+      const desiredModel = this.preferredModel.get(rawThreadId);
+      const desiredEffort = this.preferredEffort.get(rawThreadId);
+      if (desiredModel) turnParams.model = desiredModel;
+      if (desiredEffort) turnParams.effort = desiredEffort;
+
+      let res: { turn?: CodexTurnRaw };
+      try {
+        await this.ensureThreadResumed(rawThreadId);
+        try {
+          res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
+        } catch (startErr) {
+          const startMsg = startErr instanceof Error ? startErr.message : String(startErr);
+          if (/thread not (found|loaded)/i.test(startMsg)) {
+            this.resumedThreads.delete(rawThreadId);
+            await this.ensureThreadResumed(rawThreadId);
+            res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
+          } else {
+            throw startErr;
+          }
+        }
+      } catch (err) {
+        if (this.threadsHoldingLock.has(rawThreadId) && !this.activeTurns.has(rawThreadId)) {
+          this.scheduleThreadLockRelease(rawThreadId);
+        }
+        throw formatCodexSendError(err);
+      }
+
+      if (res?.turn?.id) {
+        this.activeTurns.set(rawThreadId, res.turn.id);
+      }
+
+      const titleFallback = prompt.trim() || validAttachments[0]?.name || '附件消息';
+      const existing = this.sessions.get(rawThreadId);
+      if (existing) {
+        const updated: SessionSummary = {
+          ...existing,
+          status: 'running',
+          activeTurnId: res?.turn?.id || existing.activeTurnId,
+          updatedAt: Date.now(),
+          title:
+            existing.title === '新会话' || !existing.title
+              ? titleFallback.slice(0, 60)
+              : existing.title,
+        };
+        this.sessions.set(rawThreadId, updated);
+        this.events?.onSessionUpdated(updated);
+      }
+    } finally {
+      this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
     }
   }
 
@@ -557,7 +733,15 @@ class CodexEndpoint {
 
   private async pollWatchedThread(rawThreadId: string): Promise<void> {
     const state = this.watchers.get(rawThreadId);
-    if (!state || state.inFlight || !this.connected || this.activeTurns.has(rawThreadId)) return;
+    if (
+      !state ||
+      state.inFlight ||
+      !this.connected ||
+      this.recycling ||
+      this.activeTurns.has(rawThreadId)
+    ) {
+      return;
+    }
 
     state.inFlight = true;
     try {
@@ -591,6 +775,7 @@ class CodexEndpoint {
     const child = this.spawnFactory();
     this.proc = child;
     this.resumedThreads.clear();
+    this.threadsHoldingLock.clear();
 
     const rl = readline.createInterface({ input: child.stdout!, crlfDelay: Infinity });
     rl.on('line', (line) => {
@@ -614,10 +799,17 @@ class CodexEndpoint {
     });
 
     child.on('exit', (code) => {
+      if (this.closingProcs.delete(child)) {
+        return;
+      }
+      if (this.proc !== child) {
+        return;
+      }
       const wasConnected = this.connected;
       this.connected = false;
       this.proc = null;
       this.resumedThreads.clear();
+      this.threadsHoldingLock.clear();
       for (const [, p] of this.pendingRpc) {
         clearTimeout(p.timer);
         p.reject(
@@ -647,7 +839,9 @@ class CodexEndpoint {
     this.writeJson({ method: 'initialized' });
     this.connected = true;
     this.lastError = undefined;
-    await this.fetchAvailableModels();
+    if (this.models.length === 0) {
+      await this.fetchAvailableModels();
+    }
   }
 
   private async fetchAvailableModels(): Promise<void> {
@@ -860,9 +1054,21 @@ class CodexEndpoint {
         }
         break;
       }
+      case 'thread/closed': {
+        const rawThreadId = String(p.threadId || '');
+        if (rawThreadId) {
+          this.resumedThreads.delete(rawThreadId);
+          this.threadsHoldingLock.delete(rawThreadId);
+        }
+        break;
+      }
       case 'thread/status/changed': {
         const rawThreadId = String(p.threadId || '');
         const rawStatus = p.status as { type?: string; activeFlags?: string[] } | undefined;
+        if (rawThreadId && rawStatus?.type === 'notLoaded') {
+          this.resumedThreads.delete(rawThreadId);
+          this.threadsHoldingLock.delete(rawThreadId);
+        }
         const existing = this.sessions.get(rawThreadId);
         if (existing && rawStatus) {
           const updated = {
