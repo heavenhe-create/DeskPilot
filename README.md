@@ -1,6 +1,6 @@
 # DeskPilot — 掌上操控桌面 AI Agent
 
-**DeskPilot** 是一个轻量级本地 Bridge 服务 + 内嵌移动端优先 PWA 控制端，让你在离开电脑时，直接用手机通过 **文字或语音** 实时查看、控制并审批运行在电脑及远端 SSH 主机上的 **Antigravity**、**Codex** 与 **Claude Code** 任务。
+**DeskPilot** 是一个轻量级本地 Bridge 服务 + 内嵌移动端优先 PWA 控制端，让你在离开电脑时，直接用手机通过 **文字、图片/文件或语音** 实时查看、控制并审批运行在电脑及远端 SSH 主机上的 **Antigravity**、**Codex** 与 **Claude Code** 任务。
 
 ## 界面预览
 
@@ -22,15 +22,18 @@
 ## 核心特性
 
 - **一码直连，零装包体验**：电脑启动 `deskpilot` 后终端直接打印二维码；手机相机扫码打开即用（支持添加到主屏幕作为 PWA），首次配对后自动持久化令牌，下次打开秒连。
-- **多 Agent + SSH 远端统一聚合**：单进程多 Adapter 架构，同时桥接本机与免密 SSH 远端主机上的：
-  - **Antigravity**（复用本机 Google / Antigravity 订阅账号，无需 API Key；聚合本机与 SSH 远端 Antigravity 桌面端及 `agy` CLI 会话，支持实时监听与流式续聊）
+- **多 Agent + SSH 远端统一聚合**：单进程多 Adapter 架构，支持「最近会话」与「项目分组」双视图及动态模型/推理等级（如 `Low / Medium / High / XHigh / Max`）展示与新建切换，同时桥接本机与免密 SSH 远端主机上的：
+  - **Antigravity**（复用本机 Google / Antigravity 订阅账号，无需 API Key；聚合本机与 SSH 远端 Antigravity 桌面端及 `agy` CLI 会话，读取摘要标题与实时运行状态，支持流式续聊）
   - **Codex**（原生 `codex app-server` v2 JSON-RPC 双向流式通信，聚合本机与 SSH 远端 Codex 会话，支持实时命令审批、文件修改审批与提问交互）
   - **Claude Code**（自动发现 `~/.claude/projects` 本地会话，支持 `--output-format stream-json` 实时流式续聊与中断）
   - 可选 `--ssh-hosts <host1,host2>` 额外挂载 SSH 远端主机，以及 `--demo` 沙箱模式离线体验审批与流式输出。
-- **手机语音 + 文字双模式操控**：
-  - 默认零配置使用浏览器/系统原生语音识别（支持 **「预览后发」** 和 **「说完直发」** 两种模式）。
-  - 内置零延迟 **语音指令路由**（支持语音直接说「停止任务」「新建 Codex 会话」「切换到 xxx」「刷新列表」）。
-  - 预留云端 ASR 接口（配置 `OPENAI_API_KEY` 或 `GEMINI_API_KEY` 即可自动启用 Whisper / Gemini 音频转写）。
+- **会话看图预览 + 手机发图 / 发文件（本地 & SSH）**：
+  - 会话详情页直接渲染桌面端历史截图、Agent 回复中的 Markdown 图片以及手机上传的附件，点击可全屏放大预览（Lightbox）。
+  - 输入框左侧 📎 按钮提供 **「图片 / 文件」** 选择菜单（桌面浏览器支持 `Ctrl+V` 直接粘贴截图），单条最多 5 个附件（图片 `PNG / JPG / WebP / GIF ≤ 10 MB`，PDF/日志/代码等普通文件 `≤ 20 MB`），支持纯附件发送。
+  - 附件统一保存至 `~/.deskpilot/uploads/`（SSH 会话通过 SSH 管道直传远端 `$HOME/.deskpilot/uploads/`），不污染项目 `git status`；Codex 原生通过 `localImage` 视觉通道传入图片，Antigravity 与 Claude Code 自动追加 `--add-dir` 目录读取权限。
+- **灵活语音输入（系统键盘语音 + 可选云端 ASR）**：
+  - 默认推荐直接使用手机输入法自带语音（iOS / Android 全机型零兼容问题，中英混说与技术术语更准）。
+  - 在电脑端配置 `OPENAI_API_KEY` 或 `GEMINI_API_KEY` 后，输入框自动解锁应用内 🎤 录音按钮（Whisper / Gemini 音频转写），并支持 **「预览后发 / 说完直发」** 与 **语音口令控制**（如「停止任务」「新建 Codex 会话」「切换到 xxx」「刷新列表」）。
 - **任务生命周期归电脑**：手机锁屏、切后台或断网不会中断电脑上的 Agent；重连后自动拉取最新历史和状态，并在任务完成或等待审批时触发提醒。
 
 ## 快速开始
@@ -100,7 +103,7 @@ deskpilot --demo
   ```bash
   deskpilot --tunnel
   ```
-  未绑定自有域名时自动优先使用基于系统内置 `ssh` 的 **Pinggy** 或 **Cloudflare Quick Tunnel**（`https://*.trycloudflare.com`），手机无需装任何 App，扫码即用并自动解锁网页麦克风语音权限。
+  未绑定自有域名时自动优先使用基于系统内置 `ssh` 的 **Pinggy** 或 **Cloudflare Quick Tunnel**（`https://*.trycloudflare.com`），手机无需装任何 App，扫码即可通过 HTTPS 加密连接。
 - **方案三：Tailscale 私有内网（固定地址，点对点加密）**
   1. 在电脑和手机上安装并登录同一个 [Tailscale](https://tailscale.com/) 账号。
   2. 电脑上运行 `deskpilot --tailscale`，手机扫码一次即可长期复用。
@@ -119,4 +122,5 @@ deskpilot/
 
 - 访问令牌持久化在 `~/.deskpilot/config.json`（权限 `0600`），可用 `--reset-token` 随时吊销并重新生成。
 - 拥有该令牌等同于操作本机 AI Agent，**请勿将二维码或包含 Token 的链接分享给他人**。
+- 媒体代理接口 `/api/media` 与上传接口 `/api/uploads` 均强制校验令牌，预览接口仅放行常见图片后缀（非图片返回 `403`），SSH 远端文件读写严格限定在已配置的 SSH 主机列表中。
 - Codex 命令与文件修改默认采用 `on-request` 审批策略，危险操作需在手机端手动确认放行。
