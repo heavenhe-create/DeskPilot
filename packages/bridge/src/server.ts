@@ -112,6 +112,30 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         return;
       }
 
+      if (pathname === '/pair' && req.method === 'GET') {
+        if (!checkBearerToken(req)) {
+          res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Unauthorized: missing or invalid token.');
+          return;
+        }
+        const pairUrl = getPairUrl();
+        const qrSvg = await QRCode.toString(pairUrl, { type: 'svg', margin: 2, width: 280 });
+        const html = renderPairPageHtml({
+          hostName: config.hostName,
+          networkLabel: currentNetworkLabel,
+          pairUrl,
+          qrSvg,
+        });
+        const body = Buffer.from(html, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': body.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+        return;
+      }
+
       if (pathname === '/api/pair-info' && req.method === 'GET') {
         if (!checkBearerToken(req)) {
           sendJson(res, 401, { error: 'Unauthorized' });
@@ -301,6 +325,167 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderPairPageHtml(input: {
+  hostName: string;
+  networkLabel: string;
+  pairUrl: string;
+  qrSvg: string;
+}): string {
+  const safeHost = escapeHtml(input.hostName);
+  const safeNet = escapeHtml(input.networkLabel.toUpperCase());
+  const safeUrl = escapeHtml(input.pairUrl);
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DeskPilot 高清扫码配对</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: #f1f5f9;
+      color: #0f172a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 20px;
+      padding: 28px 24px;
+      box-shadow: 0 18px 40px rgba(15, 23, 42, 0.08);
+      text-align: center;
+    }
+    .badge-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .badge {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: #2563eb;
+    }
+    .badge.net {
+      background: #ecfdf5;
+      color: #059669;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      font-weight: 700;
+    }
+    .sub {
+      margin: 0 0 20px;
+      font-size: 13.5px;
+      color: #475569;
+    }
+    .qr-box {
+      display: inline-flex;
+      padding: 14px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      margin-bottom: 18px;
+    }
+    .qr-box svg {
+      width: 260px;
+      height: 260px;
+      display: block;
+    }
+    .url-box {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 11px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      color: #334155;
+      word-break: break-all;
+      text-align: left;
+      margin-bottom: 12px;
+    }
+    .btn-row {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+    }
+    .btn {
+      flex: 1;
+      padding: 9px 14px;
+      border-radius: 10px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      color: #0f172a;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn.primary {
+      background: #0f172a;
+      border-color: #0f172a;
+      color: #ffffff;
+    }
+    .warn {
+      margin: 14px 0 0;
+      font-size: 12px;
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge-row">
+      <span class="badge">${safeHost}</span>
+      <span class="badge net">${safeNet}</span>
+    </div>
+    <h1>DeskPilot 手机扫码配对</h1>
+    <p class="sub">用手机相机扫描下方高清二维码，立即连接本机 AI Agent</p>
+    <div class="qr-box">${input.qrSvg}</div>
+    <div class="url-box" id="pair-url">${safeUrl}</div>
+    <div class="btn-row">
+      <button type="button" class="btn primary" id="copy-btn">复制配对链接</button>
+      <a class="btn" href="${safeUrl}">直接打开控制端</a>
+    </div>
+    <p class="warn">请勿将此二维码或链接分享给他人（令牌具有本机执行权限）。</p>
+  </main>
+  <script>
+    document.getElementById('copy-btn').addEventListener('click', function () {
+      var text = document.getElementById('pair-url').textContent || '';
+      var btn = this;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          btn.textContent = '已复制';
+          setTimeout(function () { btn.textContent = '复制配对链接'; }, 1600);
+        });
+      }
+    });
+  </script>
+</body>
+</html>`;
 }
 
 async function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {

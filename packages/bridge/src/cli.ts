@@ -123,6 +123,19 @@ DeskPilot — 轻量本地 AI Agent 桥接服务 (Antigravity / Codex / Claude C
 `);
 }
 
+function isLegacyWindowsConsole(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== 'win32') return false;
+  // Modern terminals on Windows set one of these environment variables and
+  // render Unicode half-block QR codes & emoji cleanly.
+  if (env.WT_SESSION || env.TERM_PROGRAM || env.ConEmuPID || env.TERM) {
+    return false;
+  }
+  return true;
+}
+
 async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   if (rawArgv[0] === 'setup-tunnel') {
@@ -173,7 +186,11 @@ async function main(): Promise<void> {
     adapters,
   });
 
-  console.log('\n🚀 正在启动 DeskPilot Bridge...\n');
+  const legacyConsole = isLegacyWindowsConsole();
+
+  console.log(
+    legacyConsole ? '\n[>] 正在启动 DeskPilot Bridge...\n' : '\n🚀 正在启动 DeskPilot Bridge...\n',
+  );
   await hub.start();
 
   const server = await startBridgeServer({
@@ -185,7 +202,11 @@ async function main(): Promise<void> {
 
   let tunnel: TunnelHandle | null = null;
   if (cli.tunnel) {
-    console.log(`🌐 正在建立公网 HTTPS 加密隧道 (${cli.tunnel})...`);
+    console.log(
+      legacyConsole
+        ? `[>] 正在建立公网 HTTPS 加密隧道 (${cli.tunnel})...`
+        : `🌐 正在建立公网 HTTPS 加密隧道 (${cli.tunnel})...`,
+    );
     tunnel = await startTunnel(cli.tunnel, config.port);
     server.setPublicBaseUrl(tunnel.publicUrl, `tunnel:${tunnel.provider}`);
   }
@@ -196,12 +217,16 @@ async function main(): Promise<void> {
       : `TUNNEL (${tunnel.provider.toUpperCase()} · HTTPS 加密，手机 5G 免装 App 直连)`
     : network.mode.toUpperCase();
 
+  const localBase = `http://127.0.0.1:${config.port}`;
+  const encodedToken = encodeURIComponent(config.token);
+
   console.log('==============================================================');
   console.log(`  DeskPilot Bridge 已就绪  (${config.hostName})`);
   console.log('==============================================================');
   console.log(`  网络模式 : ${modeDisplay}`);
   console.log(`  扫码直达 : ${server.pairUrl}`);
-  console.log(`  本机打开 : http://127.0.0.1:${config.port}/?token=${encodeURIComponent(config.token)}`);
+  console.log(`  高清扫码 : ${localBase}/pair?token=${encodedToken}`);
+  console.log(`  本机打开 : ${localBase}/?token=${encodedToken}`);
   console.log(`  WS 地址  : ${server.wsUrl}`);
   console.log(`  访问令牌 : ${config.token}`);
   if (!tunnel && network.tailscaleIp && network.mode !== 'tailscale') {
@@ -213,17 +238,42 @@ async function main(): Promise<void> {
   console.log('--------------------------------------------------------------');
   console.log('  已检测的本机 Agent 适配器:');
   for (const p of hub.getProviderStatuses()) {
-    const icon = p.available ? (p.connected ? '✅' : '🟡') : '⚪';
+    const icon = legacyConsole
+      ? p.available
+        ? p.connected
+          ? '[OK]'
+          : '[..]'
+        : '[--]'
+      : p.available
+        ? p.connected
+          ? '✅'
+          : '🟡'
+        : '⚪';
     const detail = p.available
       ? `${p.version || '已安装'}${p.reason ? ` (${p.reason})` : ''}`
       : p.reason || '未安装';
     console.log(`   ${icon} ${p.displayName.padEnd(13)} ${detail}`);
   }
   console.log('--------------------------------------------------------------');
-  console.log('  📱 用手机相机扫描下方二维码，即可一键连接并操控本机 Agent：');
-  console.log('  🔒 请勿将二维码或令牌分享给他人（令牌具有本机执行权限）\n');
+  console.log(
+    legacyConsole
+      ? '  [*] 用手机相机扫描下方二维码，即可一键连接并操控本机 Agent：'
+      : '  📱 用手机相机扫描下方二维码，即可一键连接并操控本机 Agent：',
+  );
+  console.log(
+    legacyConsole
+      ? '  [!] 请勿将二维码或令牌分享给他人（令牌具有本机执行权限）'
+      : '  🔒 请勿将二维码或令牌分享给他人（令牌具有本机执行权限）',
+  );
+  if (legacyConsole) {
+    console.log('  [i] 如终端窗口过窄导致换行，请在浏览器打开上方「高清扫码」链接\n');
+  } else {
+    console.log('');
+  }
 
-  qrcodeTerminal.generate(server.pairUrl, { small: true });
+  // Legacy Windows conhost (cmd.exe) uses SimSun/GBK fonts where Unicode half-blocks break QR codes;
+  // use pure ANSI background-colored spaces ({ small: false }) there for crisp scannable output.
+  qrcodeTerminal.generate(server.pairUrl, { small: !legacyConsole });
 
   console.log('\n  保持此窗口运行。按 Ctrl+C 停止服务。\n');
 
