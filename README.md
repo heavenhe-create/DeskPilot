@@ -38,9 +38,26 @@
 
 ## 快速开始
 
-### 1. 环境要求
-- Node.js `>= 20.10`
-- 本机至少已安装并登录以下任意一种 CLI：`agy`（Antigravity）/ `codex` / `claude`
+### 1. 使用前准备（前置条件）
+
+> DeskPilot 本身不是 AI 模型，而是运行在你电脑上的**本地桥接遥控器**——它会直接复用你电脑上已经安装并登录好的 Agent CLI 账号与订阅（**无需额外填写 API Key，不经过任何第三方中转服务器**）。
+
+1. **基础运行环境**
+   - **Node.js `>= 20.10`**（推荐最新 LTS 版本，终端执行 `node -v` 检查）
+
+2. **至少安装并登录以下任意一种 Agent CLI**（想用哪个就装哪个，装 1 个即可开始）：
+
+| Agent | 安装方式 | 首次登录与自检 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **Antigravity (`agy`)** | 参考 [Antigravity CLI 官方文档](https://antigravity.google/docs/cli/reference) 安装 `agy` | 终端运行 `agy` 完成 Google 账号登录；`agy --version` 有输出即可 | 仅安装 Antigravity 桌面客户端只能查看历史；**需安装 `agy` CLI 才能从手机发消息/新建会话** |
+| **Codex (`codex`)** | `npm install -g @openai/codex` | 终端运行 `codex` 完成账号登录；`codex --version` 有输出即可 | 与电脑端 Codex 共享同一会话线程，支持命令/文件审批 |
+| **Claude Code (`claude`)** | `npm install -g @anthropic-ai/claude-code` | 终端运行 `claude` 完成账号登录；`claude --version` 有输出即可 | 与本地 `~/.claude/projects` 共用会话，支持流式续聊 |
+
+> 💡 **还没装任何 CLI、想先体验手机界面？** 直接运行 `npx deskpilot-cli --demo` 即可用内置沙箱体验完整对话、附件与审批流程。
+
+3. **可选前置（按需准备）**
+   - **5G 公网远程访问（`deskpilot --tunnel`）**：免费临时隧道依赖系统自带 `ssh`（Windows 10+ / macOS / Linux 通常已内置）或 `cloudflared`；若要绑定自己的固定域名（`deskpilot setup-tunnel`），需安装 `cloudflared` 并拥有托管在 Cloudflare 的个人域名。
+   - **SSH 远端主机聚合（`--ssh-hosts`）**：需先配置好本机到远端主机的 **SSH 免密登录**（`ssh <host>` 无需手输密码），且远端主机上也已安装并登录对应的 `codex` 或 `agy` CLI。
 
 ### 2. 安装方式
 
@@ -90,6 +107,8 @@ deskpilot --demo
 启动后，用手机扫描终端打印的二维码即可进入 DeskPilot 移动控制端。
 
 ## 出门 5G 远程访问与多电脑配置
+
+> DeskPilot 采用**纯本地自托管架构**，没有公共中心中转服务器：每个用户都通过自己独立的隧道地址或私网 IP 直连各自电脑，互不干扰。
 
 - **方案一：自有域名 Cloudflare 永久隧道（最稳定，零确认页，支持多台电脑）**
   1. 在电脑安装 `cloudflared`（Windows：`winget install --id Cloudflare.cloudflared`，macOS：`brew install cloudflared`）。
