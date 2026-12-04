@@ -1500,15 +1500,13 @@ export class CodexAdapter implements AgentAdapter {
 export function formatCodexSendError(err: unknown): Error {
   const raw = err instanceof Error ? err.message : String(err);
   if (/already has an active writer/i.test(raw)) {
-    return new Error(
-      '该 Codex 会话正被电脑上的 Codex 桌面端（或其他 CLI 窗口）占用写入锁。请先关闭桌面端释放锁，或在手机端新建一个 Codex 会话。',
-    );
+    return new Error('会话被电脑端 Codex 占用，请彻底退出电脑端 Codex 后重试，或新建会话。');
   }
   if (/is archived/i.test(raw)) {
-    return new Error('该 Codex 会话已归档，请先取消归档或在手机端新建会话。');
+    return new Error('该会话已归档，请取消归档或新建会话。');
   }
   if (/already has an active turn/i.test(raw)) {
-    return new Error('该 Codex 会话当前正在执行中，请等待本轮完成或先点击停止。');
+    return new Error('当前会话仍在执行中，请稍候或先点击停止。');
   }
   return err instanceof Error ? err : new Error(raw);
 }
