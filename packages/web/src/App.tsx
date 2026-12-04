@@ -16,6 +16,7 @@ import { PairingScreen } from './components/PairingScreen';
 import { SessionList } from './components/SessionList';
 import { ExitConfirmation } from './components/ExitConfirmation';
 import { SettingsModal } from './components/SettingsModal';
+import { BackLayerProvider, useBackLayers } from './lib/backLayers';
 import { fireBrowserNotification } from './lib/notifications';
 import { hasConnectionPage, installExitGuard } from './lib/exitGuard';
 import {
@@ -44,7 +45,10 @@ interface ToastBanner {
   kind?: 'info' | 'warning' | 'error';
 }
 
-export const App: React.FC = () => {
+export const App: React.FC = () => <BackLayerProvider><AppContent /></BackLayerProvider>;
+
+const AppContent: React.FC = () => {
+  const backLayers = useBackLayers();
   const [savedHosts, setSavedHosts] = useState<SavedHost[]>(() => loadSavedHosts());
   const [activeHost, setActiveHost] = useState<SavedHost | null>(() => {
     // 1. Check URL query ?token=... (QR code one-scan auto-pairing)
@@ -555,6 +559,7 @@ export const App: React.FC = () => {
     const guard = installExitGuard(window, () => navigationRef.current, (action) => {
       if (action === 'cancel-confirmation') setExitConfirmationOpen(false);
       else if (action === 'close-settings') setSettingsOpen(false);
+      else if (backLayers?.dismiss()) return;
       else if (action === 'show-list') {
         unsubscribeKey(activeKeyRef.current);
         setActiveSessionKey(null);
@@ -562,7 +567,7 @@ export const App: React.FC = () => {
     });
     navigationGuard.current = guard;
     return () => { guard.dispose(); navigationGuard.current = null; };
-  }, [unsubscribeKey]);
+  }, [unsubscribeKey, backLayers]);
   useEffect(() => {
     navigationGuard.current?.sync();
   }, [showingApp, phase, activeSession, settingsOpen, exitConfirmationOpen]);

@@ -19,6 +19,7 @@ function browser(initial: unknown = {}, previous = true) {
       get state() { return entries[index]; },
       pushState(state: unknown) { entries.splice(++index); entries.push(state); },
       back() { pending.push(() => { if (index > 0) { index--; emit('popstate'); } }); },
+      forward() { pending.push(() => { if (index < entries.length - 1) { index++; emit('popstate'); } }); },
     },
   };
   const state: NavigationState = {
@@ -33,7 +34,7 @@ function browser(initial: unknown = {}, previous = true) {
   const install = () => installExitGuard(win as unknown as Window, () => state, onBack);
   const flush = () => { while (pending.length) pending.shift()!(); };
   const back = () => { win.history.back(); flush(); };
-  return { win, state, onBack, install, back, flush, emit, listeners,
+  return { win, state, onBack, install, back, flush, emit, listeners, step: () => pending.shift()?.(),
     get index() { return index; }, get length() { return entries.length; } };
 }
 
@@ -58,6 +59,30 @@ describe('application Back navigation', () => {
     const b = browser(); b.win.navigator.userActivation.hasBeenActive = false;
     b.install(); b.emit('keydown', { isTrusted: true }); b.back();
     expect(b.state.confirmationOpen).toBe(true);
+  });
+  it('reuses the activated entry for consecutive Back without another page interaction', () => {
+    const b = browser(); b.state.inChat = true; const guard = b.install();
+    const entry = b.win.history.state;
+    const push = vi.spyOn(b.win.history, 'pushState');
+    b.back(); guard.sync();
+    expect(b.state.inChat).toBe(false);
+    expect(b.win.history.state).toBe(entry);
+    b.back(); expect(b.state.confirmationOpen).toBe(true);
+    b.back(); expect(b.state.confirmationOpen).toBe(false);
+    b.back(); expect(b.state.confirmationOpen).toBe(true);
+    expect(push).not.toHaveBeenCalled();
+    expect(b.win.history.state).toBe(entry);
+  });
+  it('waits for forward restoration before dispatching Back and ignores render sync meanwhile', () => {
+    const b = browser(); b.state.inChat = true; const guard = b.install();
+    const push = vi.spyOn(b.win.history, 'pushState');
+    b.win.history.back(); b.step();
+    guard.sync();
+    expect(b.onBack).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+    b.flush();
+    expect(b.onBack).toHaveBeenCalledTimes(1);
+    expect(push).not.toHaveBeenCalled();
   });
   it('returns chat to list before asking to exit', () => {
     const b = browser(); b.state.inChat = true; b.install(); b.back();

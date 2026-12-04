@@ -1,3 +1,4 @@
+import { useBackLayer } from '../lib/backLayers';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
@@ -236,6 +237,10 @@ export const SessionList: React.FC<SessionListProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [creating, setCreating] = useState(false);
+  useBackLayer(!activeKey && searchOpen, () => setSearchOpen(false));
+  useBackLayer(!activeKey && drawerOpen, () => setDrawerOpen(false));
+  useBackLayer(!activeKey && modeMenuOpen, () => setModeMenuOpen(false));
+  useBackLayer(!activeKey && creating, () => setCreating(false));
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [pullDistance, setPullDistance] = useState(0);
   const [isPulling, setIsPulling] = useState(false);

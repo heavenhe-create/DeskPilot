@@ -37,6 +37,7 @@ export function installExitGuard(
   onBack: (action: BackAction) => void,
 ) {
   let removingEntry = false;
+  let restoringEntry = false;
   // Browser Back can skip entries created before any user activation. Arm on a
   // real pointer/key interaction instead; opening a chat is not required.
   let activated = win.navigator?.userActivation?.hasBeenActive ?? false;
@@ -53,7 +54,7 @@ export function installExitGuard(
     }
   };
   const sync = () => {
-    if (removingEntry) return;
+    if (removingEntry || restoringEntry) return;
     if (enabled()) {
       if (activated || win.navigator?.userActivation?.hasBeenActive) ensureGuard();
     }
@@ -69,13 +70,23 @@ export function installExitGuard(
       sync();
       return;
     }
+    if (restoringEntry) {
+      restoringEntry = false;
+      if (marked()) {
+        const action = backAction(getState());
+        if (action) onBack(action);
+        sync();
+      }
+      return;
+    }
     if (marked()) { sync(); return; }
     const action = backAction(getState());
     if (!action) return;
-    // Restore before rendering the asynchronous in-page confirmation. Repeated Back
-    // never grows the stack and can dismiss that dialog like any other overlay.
-    ensureGuard();
-    onBack(action);
+    // Reuse the existing forward entry. Creating a new entry from popstate can
+    // make it skippable by browser UI Back (no fresh user activation), so the
+    // next Back could leave without another popstate. Do not pushState here.
+    restoringEntry = true;
+    win.history.forward();
   };
   win.addEventListener('popstate', onPopState);
   win.addEventListener('pageshow', sync);

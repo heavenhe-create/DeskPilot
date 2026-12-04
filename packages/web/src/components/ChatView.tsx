@@ -1,3 +1,4 @@
+import { useBackLayer } from '../lib/backLayers';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -272,6 +273,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const stickToBottomRef = useRef(true);
   const prevSessionIdRef = useRef<string | null>(null);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  useBackLayer(optionsOpen, () => setOptionsOpen(false));
   const optionsMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -350,6 +352,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const isRunning = session.status === 'running';
   const { modelLabel, effortLabel } = formatModelMeta(session.model, session.reasoningEffort);
   const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
+  useBackLayer(Boolean(lightbox), () => setLightbox(null));
 
   const resolveMediaUrl = useCallback(
     (rawSrc: string) => buildMediaPreviewUrl(baseUrl, token, rawSrc, session.remoteHost),
