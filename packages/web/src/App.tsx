@@ -643,7 +643,9 @@ export const App: React.FC = () => {
             unsubscribeKey(activeSessionKey);
             setActiveSessionKey(null);
           }}
-          onSendText={(t, fromVoice, cmdRoute) => void handleSendText(t, fromVoice, cmdRoute)}
+          onSendText={(t, fromVoice, cmdRoute, attachments) =>
+            void handleSendText(t, fromVoice, cmdRoute, attachments)
+          }
           onCancelTurn={handleCancelTurn}
           onReplyInteraction={handleReplyInteraction}
         />

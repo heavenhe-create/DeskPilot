@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   FileText,
+  Image as ImageIcon,
   Loader2,
   Mic,
   MicOff,
@@ -72,13 +73,16 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [pendingItems, setPendingItems] = useState<PendingAttachmentItem[]>([]);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
 
   const voiceMode = prefs.voiceMode;
   const commandRouting = prefs.voiceCommandRouting;
 
   const handleRef = useRef<VoiceSessionHandle | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
 
   const revokeUrl = (url?: string) => {
@@ -106,7 +110,28 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
 
   useEffect(() => {
     clearAllPending();
+    setAttachMenuOpen(false);
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const onOutside = (e: MouseEvent | TouchEvent) => {
+      if (attachMenuRef.current && !attachMenuRef.current.contains(e.target as Node)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('touchstart', onOutside);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('touchstart', onOutside);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [attachMenuOpen]);
 
   useEffect(() => {
     return () => {
@@ -354,6 +379,20 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
       )}
 
       <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            handleFilesSelected(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      <input
         ref={fileInputRef}
         type="file"
         multiple
@@ -367,16 +406,58 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
       />
 
       <div className="composer-row">
-        <button
-          type="button"
-          className="attach-btn"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={disabled}
-          aria-label="发送图片或文件"
-          title="发送图片或文件（图片 ≤10MB，文件 ≤20MB，最多 5 个）"
-        >
-          <Paperclip size={18} />
-        </button>
+        <div className="attach-menu-anchor" ref={attachMenuRef}>
+          <button
+            type="button"
+            className={`attach-btn ${attachMenuOpen ? 'active' : ''}`}
+            onClick={() => setAttachMenuOpen((v) => !v)}
+            disabled={disabled}
+            aria-label="发送图片或文件"
+            aria-expanded={attachMenuOpen}
+            title="发送图片或文件"
+          >
+            <Paperclip size={18} />
+          </button>
+
+          {attachMenuOpen && (
+            <div className="attach-menu-popover" role="menu" aria-label="添加附件">
+              <button
+                type="button"
+                role="menuitem"
+                className="attach-menu-item"
+                onClick={() => {
+                  setAttachMenuOpen(false);
+                  imageInputRef.current?.click();
+                }}
+              >
+                <span className="attach-menu-icon is-image">
+                  <ImageIcon size={16} />
+                </span>
+                <span className="attach-menu-copy">
+                  <strong>图片</strong>
+                  <span>PNG / JPG / WebP / GIF · ≤10MB</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="attach-menu-item"
+                onClick={() => {
+                  setAttachMenuOpen(false);
+                  fileInputRef.current?.click();
+                }}
+              >
+                <span className="attach-menu-icon is-file">
+                  <FileText size={16} />
+                </span>
+                <span className="attach-menu-copy">
+                  <strong>文件</strong>
+                  <span>PDF / 日志 / 代码 / 任意文件 · ≤20MB</span>
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
 
         {showMicButton && (
           <button
