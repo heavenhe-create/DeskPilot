@@ -1,5 +1,47 @@
 import React, { useState } from 'react';
-import { Check, Copy, FileCode2 } from 'lucide-react';
+import { Check, Copy, FileCode2, Image as ImageIcon } from 'lucide-react';
+
+interface InlineRenderOptions {
+  mediaResolver?: (rawSrc: string) => string | null;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}
+
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg|avif|ico)(#.*)?$/i;
+
+const MarkdownImage: React.FC<{
+  src: string;
+  alt: string;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = ({ src, alt, onPreviewImage }) => {
+  const [failed, setFailed] = useState(false);
+
+  if (failed) {
+    return (
+      <span className="md-file-chip md-img-broken" title={alt || src}>
+        <ImageIcon size={12} />
+        <span>{alt || '图片加载失败'}</span>
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="md-image-btn"
+      onClick={() => onPreviewImage?.(src, alt)}
+      title={alt || '点击查看大图'}
+    >
+      <img
+        src={src}
+        alt={alt || '图片'}
+        className="md-image"
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+      {alt && <span className="md-image-caption">{alt}</span>}
+    </button>
+  );
+};
 
 interface CodeBlockProps {
   lang: string;
@@ -35,10 +77,10 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ lang, code }) => {
   );
 };
 
-function renderInline(text: string): React.ReactNode[] {
+function renderInline(text: string, opts?: InlineRenderOptions): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const regex =
-    /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\[([^\]]+)\]\((file:\/\/[^\s)]+)\)|\*([^*\n]+)\*)/g;
+    /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|!\[([^\]]*)\]\(([^)\n]+)\)|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\[([^\]]+)\]\((file:\/\/[^\s)]+)\)|\*([^*\n]+)\*)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -58,21 +100,63 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith('~~')) {
       nodes.push(<del key={key++}>{token.slice(2, -2)}</del>);
-    } else if (match[2] && match[3]) {
-      nodes.push(
-        <a key={key++} href={match[3]} target="_blank" rel="noreferrer">
-          {match[2]}
-        </a>,
-      );
+    } else if (token.startsWith('![')) {
+      const alt = match[2] || '';
+      const rawSrc = (match[3] || '').trim();
+      const resolvedSrc = opts?.mediaResolver ? opts.mediaResolver(rawSrc) : rawSrc;
+      if (resolvedSrc) {
+        nodes.push(
+          <MarkdownImage
+            key={key++}
+            src={resolvedSrc}
+            alt={alt}
+            onPreviewImage={opts?.onPreviewImage}
+          />,
+        );
+      } else {
+        nodes.push(
+          <span key={key++} className="md-file-chip" title={rawSrc}>
+            <ImageIcon size={12} />
+            <span>{alt || rawSrc}</span>
+          </span>,
+        );
+      }
     } else if (match[4] && match[5]) {
       nodes.push(
-        <span key={key++} className="md-file-chip" title={match[5]}>
-          <FileCode2 size={12} />
-          <span>{match[4]}</span>
-        </span>,
+        <a key={key++} href={match[5]} target="_blank" rel="noreferrer">
+          {match[4]}
+        </a>,
       );
-    } else if (match[6]) {
-      nodes.push(<em key={key++}>{match[6]}</em>);
+    } else if (match[6] && match[7]) {
+      const label = match[6];
+      const fileUri = match[7];
+      const resolvedImg =
+        IMAGE_FILE_EXT_RE.test(fileUri) && opts?.mediaResolver
+          ? opts.mediaResolver(fileUri.split('#')[0])
+          : null;
+      if (resolvedImg && opts?.onPreviewImage) {
+        nodes.push(
+          <button
+            key={key++}
+            type="button"
+            className="md-file-chip md-file-chip-clickable"
+            title={fileUri}
+            onClick={() => opts.onPreviewImage?.(resolvedImg, label)}
+          >
+            <ImageIcon size={12} />
+            <span>{label}</span>
+          </button>,
+        );
+      } else {
+        nodes.push(
+          <span key={key++} className="md-file-chip" title={fileUri}>
+            <FileCode2 size={12} />
+            <span>{label}</span>
+          </span>,
+        );
+      }
+    } else if (match[8]) {
+      nodes.push(<em key={key++}>{match[8]}</em>);
     }
     lastIndex = match.index + token.length;
   }
@@ -234,11 +318,14 @@ function parseMarkdownBlocks(raw: string): Block[] {
   return blocks;
 }
 
-export const MarkdownContent: React.FC<{ content: string; streaming?: boolean }> = ({
-  content,
-  streaming,
-}) => {
+export const MarkdownContent: React.FC<{
+  content: string;
+  streaming?: boolean;
+  mediaResolver?: (rawSrc: string) => string | null;
+  onPreviewImage?: (src: string, alt?: string) => void;
+}> = ({ content, streaming, mediaResolver, onPreviewImage }) => {
   const blocks = parseMarkdownBlocks(content);
+  const inlineOpts: InlineRenderOptions = { mediaResolver, onPreviewImage };
 
   return (
     <div className="md-body">
@@ -255,7 +342,7 @@ export const MarkdownContent: React.FC<{ content: string; streaming?: boolean }>
                   <thead>
                     <tr>
                       {block.headers.map((h, hIdx) => (
-                        <th key={hIdx}>{renderInline(h)}</th>
+                        <th key={hIdx}>{renderInline(h, inlineOpts)}</th>
                       ))}
                     </tr>
                   </thead>
@@ -263,7 +350,7 @@ export const MarkdownContent: React.FC<{ content: string; streaming?: boolean }>
                     {block.rows.map((row, rIdx) => (
                       <tr key={rIdx}>
                         {block.headers.map((_, cIdx) => (
-                          <td key={cIdx}>{renderInline(row[cIdx] || '')}</td>
+                          <td key={cIdx}>{renderInline(row[cIdx] || '', inlineOpts)}</td>
                         ))}
                       </tr>
                     ))}
@@ -272,15 +359,15 @@ export const MarkdownContent: React.FC<{ content: string; streaming?: boolean }>
               </div>
             );
           case 'heading': {
-            if (block.level === 1) return <h2 key={idx}>{renderInline(block.text)}</h2>;
-            if (block.level === 2) return <h3 key={idx}>{renderInline(block.text)}</h3>;
-            return <h4 key={idx}>{renderInline(block.text)}</h4>;
+            if (block.level === 1) return <h2 key={idx}>{renderInline(block.text, inlineOpts)}</h2>;
+            if (block.level === 2) return <h3 key={idx}>{renderInline(block.text, inlineOpts)}</h3>;
+            return <h4 key={idx}>{renderInline(block.text, inlineOpts)}</h4>;
           }
           case 'blockquote':
             return (
               <blockquote key={idx}>
                 {block.text.split('\n').map((line, lIdx) => (
-                  <p key={lIdx}>{renderInline(line)}</p>
+                  <p key={lIdx}>{renderInline(line, inlineOpts)}</p>
                 ))}
               </blockquote>
             );
@@ -292,7 +379,7 @@ export const MarkdownContent: React.FC<{ content: string; streaming?: boolean }>
                 style={block.indent > 0 ? { paddingLeft: `${block.indent * 14}px` } : undefined}
               >
                 <span className="md-bullet">{block.bullet}</span>
-                <span className="md-li-text">{renderInline(block.text)}</span>
+                <span className="md-li-text">{renderInline(block.text, inlineOpts)}</span>
               </div>
             );
           case 'paragraph':
@@ -301,7 +388,7 @@ export const MarkdownContent: React.FC<{ content: string; streaming?: boolean }>
                 {block.text.split('\n').map((line, lIdx) => (
                   <React.Fragment key={lIdx}>
                     {lIdx > 0 && <br />}
-                    {renderInline(line)}
+                    {renderInline(line, inlineOpts)}
                   </React.Fragment>
                 ))}
               </p>

@@ -1,22 +1,27 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Brain,
   ChevronDown,
   ChevronRight,
+  FileText,
   Folder,
+  Image as ImageIcon,
   Layers,
   SlidersHorizontal,
   Terminal,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   ChatMessage,
   InteractionReply,
   InteractionRequest,
+  MessageAttachment,
   SessionSummary,
 } from '@deskpilot/protocol';
 import { MarkdownContent } from '../lib/markdown';
+import { buildMediaPreviewUrl, formatFileSize } from '../lib/media';
 import type { UserPreferences } from '../lib/preferences';
 import { ApprovalCard } from './ApprovalCard';
 import { formatModelMeta, providerBadgeLabel } from './SessionList';
@@ -33,7 +38,12 @@ interface ChatViewProps {
   prefs: UserPreferences;
   onUpdatePrefs: (patch: Partial<UserPreferences>) => void;
   onBack: () => void;
-  onSendText: (text: string, fromVoice: boolean, enableCommandRouting: boolean) => void;
+  onSendText: (
+    text: string,
+    fromVoice: boolean,
+    enableCommandRouting: boolean,
+    attachments?: MessageAttachment[],
+  ) => void;
   onCancelTurn: () => void;
   onReplyInteraction: (reply: InteractionReply) => void;
 }
@@ -157,6 +167,72 @@ const StepGroupCard: React.FC<{ steps: ChatMessage[]; defaultExpanded: boolean }
   );
 };
 
+const MessageAttachments: React.FC<{
+  attachments: MessageAttachment[];
+  baseUrl: string;
+  token: string;
+  defaultRemoteHost?: string;
+  onPreviewImage: (src: string, alt?: string) => void;
+}> = ({ attachments, baseUrl, token, defaultRemoteHost, onPreviewImage }) => {
+  const [brokenIds, setBrokenIds] = useState<Record<string, boolean>>({});
+  const images = attachments.filter((a) => a.kind === 'image');
+  const files = attachments.filter((a) => a.kind !== 'image');
+
+  return (
+    <div className="msg-attachments">
+      {images.length > 0 && (
+        <div className={`msg-image-grid count-${Math.min(images.length, 3)}`}>
+          {images.map((att) => {
+            const url = buildMediaPreviewUrl(
+              baseUrl,
+              token,
+              att.path,
+              att.remoteHost || defaultRemoteHost,
+            );
+            if (!url || brokenIds[att.id]) {
+              return (
+                <div key={att.id} className="msg-file-chip" title={att.path}>
+                  <ImageIcon size={14} />
+                  <span className="msg-file-name">{att.name}</span>
+                </div>
+              );
+            }
+            return (
+              <button
+                key={att.id}
+                type="button"
+                className="msg-image-thumb-btn"
+                onClick={() => onPreviewImage(url, att.name)}
+                title={`点击查看大图 · ${att.name}`}
+              >
+                <img
+                  src={url}
+                  alt={att.name}
+                  className="msg-image-thumb"
+                  loading="lazy"
+                  onError={() => setBrokenIds((prev) => ({ ...prev, [att.id]: true }))}
+                />
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {files.length > 0 && (
+        <div className="msg-file-list">
+          {files.map((att) => (
+            <div key={att.id} className="msg-file-chip" title={att.path}>
+              <FileText size={14} />
+              <span className="msg-file-name">{att.name}</span>
+              {att.size ? <span className="msg-file-size">{formatFileSize(att.size)}</span> : null}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const ChatView: React.FC<ChatViewProps> = ({
   baseUrl,
   token,
@@ -254,6 +330,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const isRunning = session.status === 'running';
   const { modelLabel, effortLabel } = formatModelMeta(session.model, session.reasoningEffort);
+  const [lightbox, setLightbox] = useState<{ src: string; alt?: string } | null>(null);
+
+  const resolveMediaUrl = useCallback(
+    (rawSrc: string) => buildMediaPreviewUrl(baseUrl, token, rawSrc, session.remoteHost),
+    [baseUrl, token, session.remoteHost],
+  );
+
+  const handlePreviewImage = useCallback((src: string, alt?: string) => {
+    setLightbox({ src, alt });
+  }, []);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightbox(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightbox]);
 
   return (
     <section className="chat-pane">
@@ -417,10 +512,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
             return (
               <div key={msg.id} className={`msg-row msg-${msg.role}`}>
                 <div className="msg-bubble">
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <MessageAttachments
+                      attachments={msg.attachments}
+                      baseUrl={baseUrl}
+                      token={token}
+                      defaultRemoteHost={session.remoteHost}
+                      onPreviewImage={handlePreviewImage}
+                    />
+                  )}
                   {msg.role === 'user' ? (
-                    <div className="msg-user-text">{msg.content}</div>
+                    msg.content ? <div className="msg-user-text">{msg.content}</div> : null
                   ) : (
-                    <MarkdownContent content={msg.content} streaming={msg.streaming} />
+                    <MarkdownContent
+                      content={msg.content}
+                      streaming={msg.streaming}
+                      mediaResolver={resolveMediaUrl}
+                      onPreviewImage={handlePreviewImage}
+                    />
                   )}
                 </div>
               </div>
@@ -456,6 +565,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       <VoiceComposer
         baseUrl={baseUrl}
         token={token}
+        sessionId={session.id}
+        remoteHost={session.remoteHost}
         isRunning={isRunning}
         cloudAsrAvailable={cloudAsrAvailable}
         prefs={prefs}
@@ -463,6 +574,29 @@ export const ChatView: React.FC<ChatViewProps> = ({
         onSendText={onSendText}
         onCancelTurn={onCancelTurn}
       />
+
+      {lightbox && (
+        <div
+          className="image-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="图片预览"
+          onClick={() => setLightbox(null)}
+        >
+          <button
+            type="button"
+            className="image-lightbox-close"
+            onClick={() => setLightbox(null)}
+            aria-label="关闭预览"
+          >
+            <X size={20} />
+          </button>
+          <div className="image-lightbox-body" onClick={(e) => e.stopPropagation()}>
+            <img src={lightbox.src} alt={lightbox.alt || '预览图片'} className="image-lightbox-img" />
+            {lightbox.alt && <div className="image-lightbox-caption">{lightbox.alt}</div>}
+          </div>
+        </div>
+      )}
     </section>
   );
 };

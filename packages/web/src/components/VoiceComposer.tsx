@@ -1,5 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Send, Square } from 'lucide-react';
+import {
+  AlertCircle,
+  FileText,
+  Loader2,
+  Mic,
+  MicOff,
+  Paperclip,
+  Send,
+  Square,
+  X,
+} from 'lucide-react';
+import type { MessageAttachment } from '@deskpilot/protocol';
+import {
+  formatFileSize,
+  isImageFile,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  uploadAttachmentFile,
+} from '../lib/media';
 import type { UserPreferences } from '../lib/preferences';
 import {
   isMediaRecorderSupported,
@@ -7,21 +24,41 @@ import {
   type VoiceSessionHandle,
 } from '../lib/voice';
 
+interface PendingAttachmentItem {
+  localId: string;
+  fileName: string;
+  size: number;
+  isImage: boolean;
+  previewUrl?: string;
+  status: 'uploading' | 'ready' | 'error';
+  attachment?: MessageAttachment;
+  error?: string;
+}
+
 interface VoiceComposerProps {
   baseUrl: string;
   token: string;
+  sessionId: string;
+  remoteHost?: string;
   disabled?: boolean;
   isRunning?: boolean;
   cloudAsrAvailable?: boolean;
   prefs: UserPreferences;
   onUpdatePrefs: (patch: Partial<UserPreferences>) => void;
-  onSendText: (text: string, fromVoice: boolean, enableCommandRouting: boolean) => void;
+  onSendText: (
+    text: string,
+    fromVoice: boolean,
+    enableCommandRouting: boolean,
+    attachments?: MessageAttachment[],
+  ) => void;
   onCancelTurn: () => void;
 }
 
 export const VoiceComposer: React.FC<VoiceComposerProps> = ({
   baseUrl,
   token,
+  sessionId,
+  remoteHost,
   disabled,
   isRunning,
   cloudAsrAvailable,
@@ -33,24 +70,151 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
   const [recording, setRecording] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [pendingItems, setPendingItems] = useState<PendingAttachmentItem[]>([]);
 
   const voiceMode = prefs.voiceMode;
   const commandRouting = prefs.voiceCommandRouting;
 
   const handleRef = useRef<VoiceSessionHandle | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeUrl = (url?: string) => {
+    if (!url) return;
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+    previewUrlsRef.current.delete(url);
+  };
+
+  const clearAllPending = () => {
+    for (const url of previewUrlsRef.current) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+    previewUrlsRef.current.clear();
+    setPendingItems([]);
+    setUploadError(null);
+  };
+
+  useEffect(() => {
+    clearAllPending();
+  }, [sessionId]);
 
   useEffect(() => {
     return () => {
       handleRef.current?.cancel();
+      for (const url of previewUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore
+        }
+      }
+      previewUrlsRef.current.clear();
     };
   }, []);
 
+  const readyAttachments = pendingItems
+    .filter((item) => item.status === 'ready' && item.attachment)
+    .map((item) => item.attachment!);
+  const isUploadingAny = pendingItems.some((item) => item.status === 'uploading');
+
+  const handleFilesSelected = (files: FileList | File[]) => {
+    const incoming = Array.from(files);
+    if (incoming.length === 0) return;
+
+    setUploadError(null);
+    const activeCount = pendingItems.filter((item) => item.status !== 'error').length;
+    const remainingSlots = MAX_ATTACHMENTS_PER_MESSAGE - activeCount;
+    if (remainingSlots <= 0) {
+      setUploadError(`单条消息最多添加 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`);
+      return;
+    }
+
+    const accepted = incoming.slice(0, remainingSlots);
+    if (incoming.length > remainingSlots) {
+      setUploadError(`单条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件，已自动选取前 ${remainingSlots} 个`);
+    }
+
+    for (const file of accepted) {
+      const localId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const img = isImageFile(file);
+      let previewUrl: string | undefined;
+      if (img) {
+        try {
+          previewUrl = URL.createObjectURL(file);
+          previewUrlsRef.current.add(previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+
+      const placeholder: PendingAttachmentItem = {
+        localId,
+        fileName: file.name || 'attachment.bin',
+        size: file.size,
+        isImage: img,
+        previewUrl,
+        status: 'uploading',
+      };
+      setPendingItems((prev) => [...prev, placeholder]);
+
+      void uploadAttachmentFile({
+        baseUrl,
+        token,
+        file,
+        sessionId,
+        remoteHost,
+      })
+        .then((attachment) => {
+          setPendingItems((prev) =>
+            prev.map((item) =>
+              item.localId === localId ? { ...item, status: 'ready', attachment } : item,
+            ),
+          );
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setUploadError(msg);
+          setPendingItems((prev) =>
+            prev.map((item) =>
+              item.localId === localId ? { ...item, status: 'error', error: msg } : item,
+            ),
+          );
+        });
+    }
+  };
+
+  const removePendingItem = (localId: string) => {
+    setPendingItems((prev) => {
+      const target = prev.find((i) => i.localId === localId);
+      if (target?.previewUrl) revokeUrl(target.previewUrl);
+      return prev.filter((i) => i.localId !== localId);
+    });
+    setUploadError(null);
+  };
+
   const submitCurrentText = () => {
     const trimmed = text.trim();
-    if (!trimmed || disabled) return;
-    onSendText(trimmed, false, false);
+    if (disabled || isUploadingAny) return;
+    if (!trimmed && readyAttachments.length === 0) return;
+
+    onSendText(
+      trimmed,
+      false,
+      false,
+      readyAttachments.length > 0 ? readyAttachments : undefined,
+    );
     setText('');
+    clearAllPending();
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
@@ -61,7 +225,13 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
     if (!trimmed) return;
     setInterimText('');
     if (voiceMode === 'direct') {
-      onSendText(trimmed, true, commandRouting);
+      onSendText(
+        trimmed,
+        true,
+        commandRouting,
+        readyAttachments.length > 0 ? readyAttachments : undefined,
+      );
+      if (readyAttachments.length > 0) clearAllPending();
     } else {
       setText((prev) => (prev ? `${prev} ${trimmed}` : trimmed));
       textareaRef.current?.focus();
@@ -104,7 +274,16 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
     }
   };
 
-  const showStopButton = Boolean(isRunning) && !text.trim();
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      handleFilesSelected(files);
+    }
+  };
+
+  const hasContentToSend = Boolean(text.trim()) || readyAttachments.length > 0;
+  const showStopButton = Boolean(isRunning) && !hasContentToSend && !isUploadingAny;
 
   return (
     <div className="composer-shell">
@@ -126,9 +305,79 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
         </div>
       )}
 
-      {voiceError && <div className="voice-error-banner">{voiceError}</div>}
+      {(voiceError || uploadError) && (
+        <div className="voice-error-banner">{uploadError || voiceError}</div>
+      )}
+
+      {pendingItems.length > 0 && (
+        <div className="composer-attachments-strip" aria-label="待发送附件">
+          {pendingItems.map((item) => (
+            <div
+              key={item.localId}
+              className={`composer-att-chip ${item.isImage ? 'is-image' : 'is-file'} status-${item.status}`}
+              title={item.error || item.fileName}
+            >
+              {item.isImage && item.previewUrl ? (
+                <img src={item.previewUrl} alt={item.fileName} className="composer-att-thumb" />
+              ) : (
+                <span className="composer-att-file-icon">
+                  <FileText size={16} />
+                </span>
+              )}
+              {!item.isImage && (
+                <div className="composer-att-meta">
+                  <span className="composer-att-name">{item.fileName}</span>
+                  <span className="composer-att-size">{formatFileSize(item.size)}</span>
+                </div>
+              )}
+              {item.status === 'uploading' && (
+                <span className="composer-att-overlay" aria-label="上传中">
+                  <Loader2 size={14} className="spin" />
+                </span>
+              )}
+              {item.status === 'error' && (
+                <span className="composer-att-overlay is-error" aria-label="上传失败">
+                  <AlertCircle size={14} />
+                </span>
+              )}
+              <button
+                type="button"
+                className="composer-att-remove"
+                onClick={() => removePendingItem(item.localId)}
+                aria-label={`移除 ${item.fileName}`}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            handleFilesSelected(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
 
       <div className="composer-row">
+        <button
+          type="button"
+          className="attach-btn"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={disabled}
+          aria-label="发送图片或文件"
+          title="发送图片或文件（图片 ≤10MB，文件 ≤20MB，最多 5 个）"
+        >
+          <Paperclip size={18} />
+        </button>
+
         {showMicButton && (
           <button
             type="button"
@@ -153,12 +402,13 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
             e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`;
           }}
           onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
           placeholder={
             isRunning
               ? '任务运行中，点击右侧停止...'
               : showMicButton
-                ? '输入消息，或点左侧语音...'
-                : '输入消息，或使用键盘语音输入...'
+                ? '输入消息，或发图/语音...'
+                : '输入消息，发图片/文件，或用键盘语音...'
           }
         />
 
@@ -176,11 +426,11 @@ export const VoiceComposer: React.FC<VoiceComposerProps> = ({
           <button
             type="button"
             className="send-btn"
-            disabled={disabled || !text.trim()}
+            disabled={disabled || isUploadingAny || !hasContentToSend}
             onClick={submitCurrentText}
             aria-label="发送"
           >
-            <Send size={17} />
+            {isUploadingAny ? <Loader2 size={17} className="spin" /> : <Send size={17} />}
           </button>
         )}
       </div>

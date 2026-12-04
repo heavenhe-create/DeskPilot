@@ -2,6 +2,7 @@ import type {
   ChatMessage,
   InteractionReply,
   InteractionRequest,
+  MessageAttachment,
   ProviderId,
   ProviderStatus,
   SessionSummary,
@@ -56,6 +57,7 @@ export type ClientMessage =
       sessionId: string;
       prompt: string;
       cwd?: string;
+      attachments?: MessageAttachment[];
     }
   | {
       type: 'turn.cancel';

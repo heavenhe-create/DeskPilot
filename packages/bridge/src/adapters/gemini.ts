@@ -7,10 +7,12 @@ import readline from 'node:readline';
 import type {
   ChatMessage,
   InteractionReply,
+  MessageAttachment,
   ProviderStatus,
   SessionSummary,
 } from '@deskpilot/protocol';
 import type { AdapterEvents, AdapterSessionHistory, AgentAdapter } from './types.js';
+import { buildPromptWithAttachments } from '../media.js';
 import { getCliVersion, resolveCliBinary, spawnResolvedCli, type ResolvedCli } from '../utils/cliSpawn.js';
 
 interface GeminiChatFile {
@@ -156,7 +158,7 @@ export class GeminiAdapter implements AgentAdapter {
   async sendPrompt(
     sessionId: string,
     prompt: string,
-    options?: { cwd?: string; isNew?: boolean },
+    options?: { cwd?: string; isNew?: boolean; attachments?: MessageAttachment[] },
   ): Promise<void> {
     if (!this.resolved) {
       throw new Error(this.reason || 'Gemini CLI is not installed.');
@@ -168,23 +170,28 @@ export class GeminiAdapter implements AgentAdapter {
     const existing = this.sessions.get(sessionId);
     const cwd = options?.cwd || existing?.cwd || process.cwd();
     const now = Date.now();
+    const attachments = options?.attachments?.length ? options.attachments : undefined;
+    const displayText = prompt.trim();
+    const promptForCli = buildPromptWithAttachments(prompt, attachments);
 
     const userMsg: ChatMessage = {
       id: `user-${crypto.randomUUID()}`,
       sessionId,
       role: 'user',
-      content: prompt,
+      content: displayText,
       createdAt: now,
+      attachments,
     };
     this.appendMemoryMessage(sessionId, userMsg);
     this.events?.onMessageUpsert(this.id, sessionId, userMsg);
 
+    const titleFallback = displayText || attachments?.[0]?.name || '附件消息';
     const summary: SessionSummary = {
       id: sessionId,
       provider: this.id,
       title:
         !existing || existing.title === '新 Gemini 会话'
-          ? prompt.slice(0, 60)
+          ? titleFallback.slice(0, 60)
           : existing.title,
       cwd,
       status: 'running',
@@ -196,7 +203,7 @@ export class GeminiAdapter implements AgentAdapter {
     this.sessions.set(sessionId, summary);
     this.events?.onSessionUpdated(summary);
 
-    const args = ['-p', prompt, '--output-format', 'stream-json'];
+    const args = ['-p', promptForCli, '--output-format', 'stream-json'];
     const canResume = !options?.isNew && !sessionId.startsWith('gemini-');
     if (canResume) {
       args.push('--resume', sessionId);

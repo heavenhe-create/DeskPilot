@@ -180,6 +180,7 @@ async function main(): Promise<void> {
     config,
     network,
     hub,
+    extraSshHosts: cli.sshHosts,
   });
 
   let tunnel: TunnelHandle | null = null;

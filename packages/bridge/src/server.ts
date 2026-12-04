@@ -8,6 +8,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { ClientMessage, ServerMessage, VoiceRouteRequest } from '@deskpilot/protocol';
 import type { DeskPilotConfig, NetworkTarget } from './config.js';
 import type { SessionHub, ClientSink } from './hub.js';
+import {
+  getUploadLimits,
+  MAX_FILE_UPLOAD_BYTES,
+  MediaError,
+  readPreviewMedia,
+  saveUploadedAttachment,
+} from './media.js';
 import { getCloudAsrStatus, routeVoiceTranscript, transcribeAudioBuffer } from './voice.js';
 
 const MIME_TYPES: Record<string, string> = {
@@ -30,6 +37,7 @@ export interface BridgeServerOptions {
   webDistDir?: string;
   publicBaseUrl?: string;
   networkLabel?: string;
+  extraSshHosts?: string[];
 }
 
 export interface BridgeServerHandle {
@@ -99,6 +107,7 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
           networkMode: network.mode,
           providers: hub.getProviderStatuses(),
           cloudAsr: getCloudAsrStatus(),
+          uploads: getUploadLimits(),
         });
         return;
       }
@@ -149,11 +158,63 @@ export async function startBridgeServer(options: BridgeServerOptions): Promise<B
         return;
       }
 
+      if (pathname === '/api/uploads' && req.method === 'POST') {
+        if (!checkBearerToken(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const fileName = urlObj.searchParams.get('filename') || 'attachment.bin';
+        const sessionId = urlObj.searchParams.get('sessionId') || undefined;
+        const remoteHost = urlObj.searchParams.get('remoteHost') || undefined;
+        const mimeType = (req.headers['content-type'] || 'application/octet-stream')
+          .split(';')[0]
+          .trim();
+        const buffer = await readRawBody(req, MAX_FILE_UPLOAD_BYTES);
+        const attachment = await saveUploadedAttachment({
+          buffer,
+          fileName,
+          mimeType,
+          sessionId,
+          remoteHost,
+          extraSshHosts: options.extraSshHosts,
+        });
+        sendJson(res, 200, { attachment });
+        return;
+      }
+
+      if (pathname === '/api/media' && req.method === 'GET') {
+        if (!checkBearerToken(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const rawPath = urlObj.searchParams.get('path') || '';
+        const remoteHost = urlObj.searchParams.get('remoteHost') || undefined;
+        const { buffer, mimeType } = await readPreviewMedia({
+          rawPath,
+          remoteHost,
+          extraSshHosts: options.extraSshHosts,
+        });
+        res.writeHead(200, {
+          'Content-Type': mimeType,
+          'Content-Length': buffer.length,
+          'Cache-Control': 'private, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+        });
+        res.end(buffer);
+        return;
+      }
+
       // Serve embedded mobile-first PWA static files
       serveStaticPwa(webDistDir, pathname, res);
     } catch (err) {
+      if (err instanceof MediaError) {
+        sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { error: message });
+      const status = message.includes('exceeds limit') ? 413 : 500;
+      sendJson(res, status, { error: message });
     }
   });
 

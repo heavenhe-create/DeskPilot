@@ -7,10 +7,16 @@ import readline from 'node:readline';
 import type {
   ChatMessage,
   InteractionReply,
+  MessageAttachment,
   ProviderModelOption,
   ProviderStatus,
   SessionSummary,
 } from '@deskpilot/protocol';
+import {
+  buildPromptWithAttachments,
+  extractDeskPilotAttachmentsFromText,
+  getAttachmentUploadDirs,
+} from '../media.js';
 
 const CLAUDE_MODELS: ProviderModelOption[] = [
   {
@@ -188,7 +194,7 @@ export class ClaudeAdapter implements AgentAdapter {
   async sendPrompt(
     sessionId: string,
     prompt: string,
-    options?: { cwd?: string; isNew?: boolean },
+    options?: { cwd?: string; isNew?: boolean; attachments?: MessageAttachment[] },
   ): Promise<void> {
     if (!this.resolved) {
       throw new Error(this.reason || 'Claude Code CLI is not installed.');
@@ -200,22 +206,28 @@ export class ClaudeAdapter implements AgentAdapter {
     const existing = this.sessions.get(sessionId);
     const cwd = options?.cwd || existing?.cwd || process.cwd();
     const now = Date.now();
+    const attachments = options?.attachments?.length ? options.attachments : undefined;
+    const displayText = prompt.trim();
+    const promptForCli = buildPromptWithAttachments(prompt, attachments);
+
     const userMsg: ChatMessage = {
       id: `user-${crypto.randomUUID()}`,
       sessionId,
       role: 'user',
-      content: prompt,
+      content: displayText,
       createdAt: now,
+      attachments,
     };
     this.appendMemoryMessage(sessionId, userMsg);
     this.events?.onMessageUpsert(this.id, sessionId, userMsg);
 
+    const titleFallback = displayText || attachments?.[0]?.name || '附件消息';
     const summary: SessionSummary = {
       id: sessionId,
       provider: this.id,
       title:
         !existing || existing.title === '新 Claude 会话'
-          ? prompt.slice(0, 60)
+          ? titleFallback.slice(0, 60)
           : existing.title,
       cwd,
       status: 'running',
@@ -228,7 +240,7 @@ export class ClaudeAdapter implements AgentAdapter {
     this.sessions.set(sessionId, summary);
     this.events?.onSessionUpdated(summary);
 
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
+    const args = ['-p', promptForCli, '--output-format', 'stream-json', '--verbose'];
     const isExistingSession = !options?.isNew && this.sessionFiles.has(sessionId);
     if (isExistingSession) {
       args.push('--resume', sessionId);
@@ -240,6 +252,9 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     if (existing?.reasoningEffort) {
       args.push('--effort', existing.reasoningEffort);
+    }
+    for (const dir of getAttachmentUploadDirs(attachments)) {
+      args.push('--add-dir', dir);
     }
 
     const child = spawnResolvedCli(this.resolved, args, {
@@ -603,14 +618,47 @@ export function parseClaudeJsonlMessages(filePath: string, sessionId: string): C
     const baseId = entry.uuid || `claude-${++seq}`;
 
     if (entry.type === 'user') {
-      const text = extractClaudeContentText(entry.message.content);
-      if (text) {
+      const rawText = extractClaudeContentText(entry.message.content);
+      const { text, attachments } = extractDeskPilotAttachmentsFromText(rawText);
+      const imageBlocks: MessageAttachment[] = [...attachments];
+      if (Array.isArray(entry.message.content)) {
+        entry.message.content.forEach((block, idx) => {
+          if (block.type === 'image' && block.source && typeof block.source === 'object') {
+            const src = block.source as { type?: string; media_type?: string; data?: string; url?: string };
+            if (src.type === 'url' && typeof src.url === 'string' && src.url) {
+              imageBlocks.push({
+                id: `${baseId}-img-${idx}`,
+                name: `image-${idx + 1}.png`,
+                path: src.url,
+                mimeType: src.media_type || 'image/png',
+                kind: 'image',
+              });
+            } else if (
+              src.type === 'base64' &&
+              typeof src.data === 'string' &&
+              src.data.length > 0 &&
+              src.data.length < 4 * 1024 * 1024
+            ) {
+              const mediaType = src.media_type || 'image/png';
+              imageBlocks.push({
+                id: `${baseId}-img-${idx}`,
+                name: `image-${idx + 1}.${mediaType.split('/')[1] || 'png'}`,
+                path: `data:${mediaType};base64,${src.data}`,
+                mimeType: mediaType,
+                kind: 'image',
+              });
+            }
+          }
+        });
+      }
+      if (text || imageBlocks.length > 0) {
         messages.push({
           id: baseId,
           sessionId,
           role: 'user',
           content: text,
           createdAt: ts,
+          attachments: imageBlocks.length > 0 ? imageBlocks : undefined,
         });
       }
     } else if (entry.type === 'assistant') {

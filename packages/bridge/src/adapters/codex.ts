@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   InteractionReply,
   InteractionRequest,
+  MessageAttachment,
   ProviderModelOption,
   ProviderStatus,
   SessionStatus,
@@ -16,6 +17,12 @@ import type {
   UserInputQuestion,
 } from '@deskpilot/protocol';
 import type { AdapterEvents, AdapterSessionHistory, AgentAdapter } from './types.js';
+import {
+  buildPromptWithAttachments,
+  extractDeskPilotAttachmentsFromText,
+  inferMimeType,
+  isVisionImageAttachment,
+} from '../media.js';
 import {
   getCliVersion,
   resolveCliBinary,
@@ -352,7 +359,11 @@ class CodexEndpoint {
     return this.sessions.get(res.thread.id) || summary;
   }
 
-  async sendPrompt(rawThreadId: string, prompt: string): Promise<void> {
+  async sendPrompt(
+    rawThreadId: string,
+    prompt: string,
+    attachments?: MessageAttachment[],
+  ): Promise<void> {
     await this.ensureStarted();
     if (!this.resumedThreads.has(rawThreadId)) {
       await this.rpc('thread/resume', {
@@ -363,9 +374,27 @@ class CodexEndpoint {
       this.resumedThreads.add(rawThreadId);
     }
 
+    const validAttachments = attachments || [];
+    const visionImages = validAttachments.filter(
+      (att) => att.kind === 'image' && isVisionImageAttachment(att.mimeType, att.name),
+    );
+    const otherFiles = validAttachments.filter(
+      (att) => !(att.kind === 'image' && isVisionImageAttachment(att.mimeType, att.name)),
+    );
+
+    const textForTurn = buildPromptWithAttachments(prompt, otherFiles);
+    const input: Array<Record<string, unknown>> = [];
+    if (textForTurn) {
+      input.push({ type: 'text', text: textForTurn, text_elements: [] });
+    }
+    for (const img of visionImages) {
+      input.push({ type: 'localImage', path: img.path });
+    }
+    if (input.length === 0) return;
+
     const turnParams: Record<string, unknown> = {
       threadId: rawThreadId,
-      input: [{ type: 'text', text: prompt, text_elements: [] }],
+      input,
     };
     const desiredModel = this.preferredModel.get(rawThreadId);
     const desiredEffort = this.preferredEffort.get(rawThreadId);
@@ -378,6 +407,7 @@ class CodexEndpoint {
       this.activeTurns.set(rawThreadId, res.turn.id);
     }
 
+    const titleFallback = prompt.trim() || validAttachments[0]?.name || '附件消息';
     const existing = this.sessions.get(rawThreadId);
     if (existing) {
       const updated: SessionSummary = {
@@ -385,7 +415,10 @@ class CodexEndpoint {
         status: 'running',
         activeTurnId: res?.turn?.id || existing.activeTurnId,
         updatedAt: Date.now(),
-        title: existing.title === '新会话' || !existing.title ? prompt.slice(0, 60) : existing.title,
+        title:
+          existing.title === '新会话' || !existing.title
+            ? titleFallback.slice(0, 60)
+            : existing.title,
       };
       this.sessions.set(rawThreadId, updated);
       this.events?.onSessionUpdated(updated);
@@ -461,7 +494,7 @@ class CodexEndpoint {
       let changedAny = false;
 
       for (const msg of history.messages) {
-        const sig = `${msg.role}:${msg.content.length}:${msg.content.slice(-48)}:${msg.tool?.status || ''}`;
+        const sig = `${msg.role}:${msg.content.length}:${msg.content.slice(-48)}:${msg.tool?.status || ''}:${msg.attachments?.length || 0}`;
         if (state.signatures.get(msg.id) !== sig) {
           state.signatures.set(msg.id, sig);
           if (!isInitialSeed) {
@@ -972,24 +1005,48 @@ class CodexEndpoint {
 
     switch (item.type) {
       case 'userMessage': {
-        const rawText = (item.content || [])
-          .map((c) => {
-            if (c.type === 'text') return c.text || '';
-            if (c.type === 'localImage') return `[图片: ${c.path || ''}]`;
-            if (c.type === 'image') return `[图片]`;
-            return '';
-          })
-          .filter(Boolean)
-          .join('\n');
-        const cleaned = cleanCodexUserPrompt(rawText);
-        if (!cleaned) return null;
+        const textParts: string[] = [];
+        const attachments: MessageAttachment[] = [];
+        (item.content || []).forEach((c, idx) => {
+          if (c.type === 'text' && c.text) {
+            textParts.push(c.text);
+          } else if (c.type === 'localImage' && c.path) {
+            const name = path.basename(c.path.replace(/\\/g, '/')) || `image-${idx + 1}.png`;
+            attachments.push({
+              id: `${item.id}-img-${idx}`,
+              name,
+              path: c.path,
+              mimeType: inferMimeType(name, 'image/png'),
+              kind: 'image',
+              remoteHost: this.remoteHost,
+            });
+          } else if (c.type === 'image' && c.url) {
+            const name = path.basename(c.url.split('?')[0]) || `image-${idx + 1}.png`;
+            attachments.push({
+              id: `${item.id}-img-${idx}`,
+              name,
+              path: c.url,
+              mimeType: inferMimeType(name, 'image/png'),
+              kind: 'image',
+            });
+          }
+        });
+        const cleanedRaw = cleanCodexUserPrompt(textParts.join('\n'));
+        const extracted = extractDeskPilotAttachmentsFromText(cleanedRaw, this.remoteHost);
+        for (const att of extracted.attachments) {
+          if (!attachments.some((existing) => existing.path === att.path)) {
+            attachments.push(att);
+          }
+        }
+        if (!extracted.text && attachments.length === 0) return null;
         return {
           id: item.id,
           sessionId: publicSessionId,
           role: 'user',
-          content: cleaned,
+          content: extracted.text,
           createdAt,
           turnId,
+          attachments: attachments.length > 0 ? attachments : undefined,
         };
       }
       case 'agentMessage':
@@ -1298,9 +1355,13 @@ export class CodexAdapter implements AgentAdapter {
     return this.localEndpoint.createSession(options);
   }
 
-  async sendPrompt(sessionId: string, prompt: string): Promise<void> {
+  async sendPrompt(
+    sessionId: string,
+    prompt: string,
+    options?: { cwd?: string; attachments?: MessageAttachment[] },
+  ): Promise<void> {
     const { endpoint, rawThreadId } = this.resolveEndpointForSession(sessionId);
-    return endpoint.sendPrompt(rawThreadId, prompt);
+    return endpoint.sendPrompt(rawThreadId, prompt, options?.attachments);
   }
 
   async cancelTurn(sessionId: string): Promise<void> {

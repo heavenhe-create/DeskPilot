@@ -5,6 +5,7 @@ import {
   type ChatMessage,
   type InteractionReply,
   type InteractionRequest,
+  type MessageAttachment,
   type ProviderId,
   type ProviderStatus,
   type ServerMessage,
@@ -263,17 +264,23 @@ export const App: React.FC = () => {
             }
             // Coalesce optimistic local message (user-* / agy-asst-* / claude-asst-*) with persisted transcript message
             const incomingText = msg.message.content.trim();
-            if (incomingText && (msg.message.role === 'user' || msg.message.role === 'assistant')) {
+            const incomingAttKey = (msg.message.attachments || []).map((a) => a.path).join('|');
+            if (
+              (incomingText || incomingAttKey) &&
+              (msg.message.role === 'user' || msg.message.role === 'assistant')
+            ) {
               for (let i = list.length - 1; i >= Math.max(0, list.length - 8); i--) {
                 const candidate = list[i];
                 const isOptimisticPair =
                   (candidate.id.startsWith('user-') && !msg.message.id.startsWith('user-')) ||
                   (candidate.id.startsWith('agy-asst-') && !msg.message.id.startsWith('agy-asst-')) ||
                   (candidate.id.startsWith('claude-asst-') && !msg.message.id.startsWith('claude-asst-'));
+                const candidateAttKey = (candidate.attachments || []).map((a) => a.path).join('|');
                 if (
                   isOptimisticPair &&
                   candidate.role === msg.message.role &&
                   candidate.content.trim() === incomingText &&
+                  candidateAttKey === incomingAttKey &&
                   Math.abs(candidate.createdAt - msg.message.createdAt) < 120_000
                 ) {
                   const next = [...list];
@@ -460,10 +467,11 @@ export const App: React.FC = () => {
     text: string,
     fromVoice: boolean,
     enableCommandRouting: boolean,
+    attachments?: MessageAttachment[],
   ) => {
     if (!activeSession || !activeHost) return;
 
-    if (fromVoice && enableCommandRouting) {
+    if (fromVoice && enableCommandRouting && text.trim()) {
       const routed = await routeVoiceCommand(activeHost.baseUrl, activeHost.token, {
         transcript: text,
         activeSessionId: activeSession.id,
@@ -523,6 +531,7 @@ export const App: React.FC = () => {
       sessionId: activeSession.id,
       prompt: text,
       cwd: activeSession.cwd,
+      attachments: attachments && attachments.length > 0 ? attachments : undefined,
     });
   };
 

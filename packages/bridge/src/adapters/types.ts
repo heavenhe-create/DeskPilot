@@ -2,6 +2,7 @@ import type {
   ChatMessage,
   InteractionReply,
   InteractionRequest,
+  MessageAttachment,
   ProviderId,
   ProviderStatus,
   SessionSummary,
@@ -53,7 +54,11 @@ export interface AgentAdapter {
     model?: string;
     reasoningEffort?: string;
   }): Promise<SessionSummary>;
-  sendPrompt(sessionId: string, prompt: string, options?: { cwd?: string }): Promise<void>;
+  sendPrompt(
+    sessionId: string,
+    prompt: string,
+    options?: { cwd?: string; attachments?: MessageAttachment[] },
+  ): Promise<void>;
   cancelTurn(sessionId: string): Promise<void>;
   respondInteraction(reply: InteractionReply): Promise<void>;
 

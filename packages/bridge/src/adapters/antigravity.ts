@@ -8,12 +8,20 @@ import readline from 'node:readline';
 import type {
   ChatMessage,
   InteractionReply,
+  MessageAttachment,
   ProviderModelOption,
   ProviderStatus,
   SessionSummary,
 } from '@deskpilot/protocol';
 import type { AdapterEvents, AdapterSessionHistory, AgentAdapter } from './types.js';
 import { discoverCodexSshHosts, type CodexSshHostSpec } from './codex.js';
+import {
+  buildPromptWithAttachments,
+  extractDeskPilotAttachmentsFromText,
+  getAttachmentUploadDirs,
+  inferMimeType,
+  isPreviewableImagePath,
+} from '../media.js';
 import {
   getCliVersion,
   resolveCliBinary,
@@ -32,6 +40,7 @@ interface AgyTranscriptEntry {
   content?: string;
   thinking?: string;
   tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+  media?: Array<{ mime_type?: string; uri?: string }>;
   truncated_fields?: string[];
 }
 
@@ -683,7 +692,7 @@ export class AntigravityAdapter implements AgentAdapter {
   async sendPrompt(
     sessionId: string,
     prompt: string,
-    options?: { cwd?: string },
+    options?: { cwd?: string; attachments?: MessageAttachment[] },
   ): Promise<void> {
     const { remoteHost, rawSessionId } = decodeAntigravitySessionId(sessionId);
     if (this.activeProcs.has(sessionId)) {
@@ -701,23 +710,28 @@ export class AntigravityAdapter implements AgentAdapter {
     const meta = this.discovered.get(sessionId);
     const cwd = options?.cwd || existing?.cwd || (remoteHost ? '~' : process.cwd());
     const now = Date.now();
+    const attachments = options?.attachments?.length ? options.attachments : undefined;
+    const displayText = prompt.trim();
+    const promptForCli = buildPromptWithAttachments(prompt, attachments);
 
     const userMsg: ChatMessage = {
       id: `user-${crypto.randomUUID()}`,
       sessionId,
       role: 'user',
-      content: prompt,
+      content: displayText,
       createdAt: now,
+      attachments,
     };
     this.appendMemoryMessage(sessionId, userMsg);
     this.events?.onMessageUpsert(this.id, sessionId, userMsg);
 
+    const titleFallback = displayText || attachments?.[0]?.name || '附件消息';
     const summary: SessionSummary = {
       id: sessionId,
       provider: this.id,
       title:
         !existing || existing.title === '新 Antigravity 会话'
-          ? prompt.slice(0, 60)
+          ? titleFallback.slice(0, 60)
           : existing.title,
       cwd,
       remoteHost,
@@ -738,7 +752,7 @@ export class AntigravityAdapter implements AgentAdapter {
       cliConvId = rawSessionId;
     }
 
-    let effectivePrompt = prompt;
+    let effectivePrompt = promptForCli;
     if (!cliConvId && meta?.origin === 'desktop') {
       let recent: ChatMessage[] = [];
       if (remoteHostState) {
@@ -762,7 +776,7 @@ export class AntigravityAdapter implements AgentAdapter {
         const recap = recent
           .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 600)}`)
           .join('\n\n');
-        effectivePrompt = `${CONTINUATION_MARKER_PREFIX}${sessionId}]\n${LEGACY_CONTINUATION_PREFIX}，请基于此上下文继续回答用户的最新消息：\n\n${recap}\n\n---\n用户最新消息：\n${prompt}`;
+        effectivePrompt = `${CONTINUATION_MARKER_PREFIX}${sessionId}]\n${LEGACY_CONTINUATION_PREFIX}，请基于此上下文继续回答用户的最新消息：\n\n${recap}\n\n---\n用户最新消息：\n${promptForCli}`;
       }
       const hintMsg: ChatMessage = {
         id: `agy-bridge-note-${sessionId}`,
@@ -787,6 +801,9 @@ export class AntigravityAdapter implements AgentAdapter {
       '--settings',
       JSON.stringify({ toolPermission: 'always-proceed', agentMode: 'accept-edits' }),
     ];
+    for (const dir of getAttachmentUploadDirs(attachments)) {
+      args.push('--add-dir', dir);
+    }
     if (cliConvId) {
       args.push('--conversation', cliConvId);
     }
@@ -2189,6 +2206,8 @@ export function parseAntigravityTranscriptContent(
     }
   };
 
+  const { remoteHost } = decodeAntigravitySessionId(sessionId);
+
   for (let i = 0; i < compactLines.length; i++) {
     let entry: AgyTranscriptEntry;
     try {
@@ -2210,15 +2229,41 @@ export function parseAntigravityTranscriptContent(
     const ts = entry.created_at ? Date.parse(entry.created_at) || Date.now() : Date.now();
     const step = entry.step_index ?? i;
 
-    if (entry.type === 'USER_INPUT' && entry.content) {
-      const text = extractUserRequestText(entry.content);
-      if (text) {
+    if (entry.type === 'USER_INPUT' && (entry.content || (entry.media && entry.media.length > 0))) {
+      const rawText = entry.content ? extractUserRequestText(entry.content) : '';
+      const { text, attachments: markerAttachments } = extractDeskPilotAttachmentsFromText(
+        rawText,
+        remoteHost,
+      );
+      const attachments: MessageAttachment[] = [...markerAttachments];
+      const seenPaths = new Set(attachments.map((a) => a.path));
+
+      if (Array.isArray(entry.media)) {
+        entry.media.forEach((m, mIdx) => {
+          const uri = typeof m.uri === 'string' ? m.uri.trim() : '';
+          if (!uri || seenPaths.has(uri)) return;
+          seenPaths.add(uri);
+          const name = path.basename(uri.replace(/\\/g, '/')) || `image-${mIdx + 1}.png`;
+          const mime = inferMimeType(name, m.mime_type);
+          attachments.push({
+            id: `${idPrefix}agy-media-${step}-${mIdx}`,
+            name,
+            path: uri,
+            mimeType: mime,
+            kind: mime.startsWith('image/') || isPreviewableImagePath(uri) ? 'image' : 'file',
+            remoteHost,
+          });
+        });
+      }
+
+      if (text || attachments.length > 0) {
         messages.push({
           id: `${idPrefix}agy-u-${step}`,
           sessionId,
           role: 'user',
           content: text,
           createdAt: ts,
+          attachments: attachments.length > 0 ? attachments : undefined,
         });
       }
     } else if (entry.type === 'PLANNER_RESPONSE') {

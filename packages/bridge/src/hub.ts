@@ -288,7 +288,10 @@ export class SessionHub {
         case 'prompt.send': {
           const adapter = this.requireAdapter(msg.provider);
           this.subscribeClient(client, msg.provider, msg.sessionId);
-          await adapter.sendPrompt(msg.sessionId, msg.prompt, { cwd: msg.cwd });
+          await adapter.sendPrompt(msg.sessionId, msg.prompt, {
+            cwd: msg.cwd,
+            attachments: msg.attachments,
+          });
           client.send({
             type: 'ack',
             requestId: msg.requestId,

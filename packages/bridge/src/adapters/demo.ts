@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   InteractionReply,
   InteractionRequest,
+  MessageAttachment,
   ProviderStatus,
   SessionSummary,
 } from '@deskpilot/protocol';
@@ -116,16 +117,22 @@ export class DemoAdapter implements AgentAdapter {
     return this.sessions.get(id)!;
   }
 
-  async sendPrompt(sessionId: string, prompt: string): Promise<void> {
+  async sendPrompt(
+    sessionId: string,
+    prompt: string,
+    options?: { cwd?: string; attachments?: MessageAttachment[] },
+  ): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Demo session not found');
 
+    const attachments = options?.attachments?.length ? options.attachments : undefined;
     const userMsg: ChatMessage = {
       id: `user-${crypto.randomUUID()}`,
       sessionId,
       role: 'user',
       content: prompt,
       createdAt: Date.now(),
+      attachments,
     };
     this.pushMessage(sessionId, userMsg);
     this.events?.onMessageUpsert('demo', sessionId, userMsg);
@@ -160,9 +167,12 @@ export class DemoAdapter implements AgentAdapter {
       return;
     }
 
+    const attSummary = attachments?.length
+      ? `\n\n已收到 **${attachments.length}** 个附件：${attachments.map((a) => `\`${a.name}\``).join('、')}`
+      : '';
     this.streamReply(
       sessionId,
-      `已收到你的远程指令：\n\n> ${prompt}\n\n当前为 **Demo Sandbox** 模拟响应。你也可以点击顶部切换到 **Codex / Claude Code / Gemini** 会话，直接操控本机代码仓库。`,
+      `已收到你的远程指令：\n\n> ${prompt || '（仅附件）'}${attSummary}\n\n当前为 **Demo Sandbox** 模拟响应。你也可以点击顶部切换到 **Codex / Claude Code / Antigravity** 会话，直接操控本机代码仓库。`,
     );
   }
 

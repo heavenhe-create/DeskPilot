@@ -73,6 +73,17 @@ export interface ToolCallInfo {
 
 export type ChatRole = 'user' | 'assistant' | 'system' | 'tool' | 'reasoning';
 
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  /** Absolute path on the target host (local machine or SSH host), or HTTP(S) URL. */
+  path: string;
+  mimeType: string;
+  size?: number;
+  kind: 'image' | 'file';
+  remoteHost?: string;
+}
+
 export interface ChatMessage {
   id: string;
   sessionId: string;
@@ -82,6 +93,7 @@ export interface ChatMessage {
   streaming?: boolean;
   turnId?: string;
   tool?: ToolCallInfo;
+  attachments?: MessageAttachment[];
 }
 
 export interface UserInputOption {
