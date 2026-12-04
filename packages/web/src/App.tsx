@@ -16,6 +16,7 @@ import { PairingScreen } from './components/PairingScreen';
 import { SessionList } from './components/SessionList';
 import { SettingsModal } from './components/SettingsModal';
 import { fireBrowserNotification } from './lib/notifications';
+import { installExitGuard } from './lib/exitGuard';
 import {
   loadPreferences,
   savePreferences,
@@ -43,6 +44,7 @@ interface ToastBanner {
 }
 
 export const App: React.FC = () => {
+  useEffect(() => installExitGuard(window), []);
   const [savedHosts, setSavedHosts] = useState<SavedHost[]>(() => loadSavedHosts());
   const [activeHost, setActiveHost] = useState<SavedHost | null>(() => {
     // 1. Check URL query ?token=... (QR code one-scan auto-pairing)
@@ -554,6 +556,8 @@ export const App: React.FC = () => {
   };
 
   const handleDisconnect = () => {
+    if (!window.confirm('确定退出当前连接吗？')) return;
+
     clientRef.current?.dispose();
     setSettingsOpen(false);
     setActiveSessionKey(null);
