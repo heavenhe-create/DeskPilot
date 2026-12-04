@@ -205,6 +205,7 @@ class CodexEndpoint {
   private nextRpcId = 1;
   private readonly pendingRpc = new Map<number, PendingRpc>();
   private readonly resumedThreads = new Set<string>();
+  private readonly releaseLockTimers = new Map<string, NodeJS.Timeout>();
   private readonly sessions = new Map<string, SessionSummary>();
   private readonly preferredModel = new Map<string, string>();
   private readonly preferredEffort = new Map<string, string>();
@@ -258,6 +259,10 @@ class CodexEndpoint {
     for (const rawId of Array.from(this.watchers.keys())) {
       this.unwatchThread(rawId);
     }
+    for (const t of this.releaseLockTimers.values()) {
+      clearTimeout(t);
+    }
+    this.releaseLockTimers.clear();
     for (const [, p] of this.pendingRpc) {
       clearTimeout(p.timer);
       p.reject(new Error(`Codex endpoint (${this.key}) disposed`));
@@ -359,20 +364,70 @@ class CodexEndpoint {
     return this.sessions.get(res.thread.id) || summary;
   }
 
+  private cancelScheduledLockRelease(rawThreadId: string): void {
+    const existing = this.releaseLockTimers.get(rawThreadId);
+    if (existing) {
+      clearTimeout(existing);
+      this.releaseLockTimers.delete(rawThreadId);
+    }
+  }
+
+  /**
+   * Politely unloads an idle thread from our app-server shortly after a turn finishes
+   * so the per-thread writer lock is released for Codex Desktop / other local CLIs.
+   */
+  private scheduleThreadLockRelease(rawThreadId: string): void {
+    this.cancelScheduledLockRelease(rawThreadId);
+    if (!this.resumedThreads.has(rawThreadId)) return;
+    const timer = setTimeout(() => {
+      this.releaseLockTimers.delete(rawThreadId);
+      if (
+        !this.connected ||
+        this.activeTurns.has(rawThreadId) ||
+        this.hasPendingApproval(rawThreadId) ||
+        !this.resumedThreads.has(rawThreadId)
+      ) {
+        return;
+      }
+      this.resumedThreads.delete(rawThreadId);
+      void this.rpc('thread/unsubscribe', { threadId: rawThreadId }, 5_000).catch(() => {
+        // Older Codex versions or already-unloaded threads may reject; safe to ignore.
+      });
+    }, 1500);
+    this.releaseLockTimers.set(rawThreadId, timer);
+  }
+
+  private async ensureThreadResumed(rawThreadId: string): Promise<void> {
+    if (this.resumedThreads.has(rawThreadId)) return;
+    const doResume = () =>
+      this.rpc('thread/resume', {
+        threadId: rawThreadId,
+        excludeTurns: true,
+        approvalPolicy: 'on-request',
+      });
+
+    try {
+      await doResume();
+      this.resumedThreads.add(rawThreadId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/is closing/i.test(msg)) {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        await doResume();
+        this.resumedThreads.add(rawThreadId);
+        return;
+      }
+      throw err;
+    }
+  }
+
   async sendPrompt(
     rawThreadId: string,
     prompt: string,
     attachments?: MessageAttachment[],
   ): Promise<void> {
     await this.ensureStarted();
-    if (!this.resumedThreads.has(rawThreadId)) {
-      await this.rpc('thread/resume', {
-        threadId: rawThreadId,
-        excludeTurns: true,
-        approvalPolicy: 'on-request',
-      });
-      this.resumedThreads.add(rawThreadId);
-    }
+    this.cancelScheduledLockRelease(rawThreadId);
 
     const validAttachments = attachments || [];
     const visionImages = validAttachments.filter(
@@ -401,7 +456,24 @@ class CodexEndpoint {
     if (desiredModel) turnParams.model = desiredModel;
     if (desiredEffort) turnParams.effort = desiredEffort;
 
-    const res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
+    let res: { turn?: CodexTurnRaw };
+    try {
+      await this.ensureThreadResumed(rawThreadId);
+      try {
+        res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
+      } catch (startErr) {
+        const startMsg = startErr instanceof Error ? startErr.message : String(startErr);
+        if (/thread not (found|loaded)/i.test(startMsg)) {
+          this.resumedThreads.delete(rawThreadId);
+          await this.ensureThreadResumed(rawThreadId);
+          res = (await this.rpc('turn/start', turnParams)) as { turn?: CodexTurnRaw };
+        } else {
+          throw startErr;
+        }
+      }
+    } catch (err) {
+      throw formatCodexSendError(err);
+    }
 
     if (res?.turn?.id) {
       this.activeTurns.set(rawThreadId, res.turn.id);
@@ -838,6 +910,7 @@ class CodexEndpoint {
             'Codex 已完成当前回复',
           );
         }
+        this.scheduleThreadLockRelease(rawThreadId);
         break;
       }
       case 'item/started':
@@ -1424,6 +1497,22 @@ export class CodexAdapter implements AgentAdapter {
  * `# Files mentioned by the user:`, `<environment_context>`) so chat bubbles and
  * session titles show the user's actual request cleanly.
  */
+export function formatCodexSendError(err: unknown): Error {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/already has an active writer/i.test(raw)) {
+    return new Error(
+      '该 Codex 会话正被电脑上的 Codex 桌面端（或其他 CLI 窗口）占用写入锁。请先关闭桌面端释放锁，或在手机端新建一个 Codex 会话。',
+    );
+  }
+  if (/is archived/i.test(raw)) {
+    return new Error('该 Codex 会话已归档，请先取消归档或在手机端新建会话。');
+  }
+  if (/already has an active turn/i.test(raw)) {
+    return new Error('该 Codex 会话当前正在执行中，请等待本轮完成或先点击停止。');
+  }
+  return err instanceof Error ? err : new Error(raw);
+}
+
 export function cleanCodexUserPrompt(raw: string): string {
   let text = raw.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, '').trim();
   const reqMarker = text.match(/##\s*My request for Codex:\s*([\s\S]*)$/i);

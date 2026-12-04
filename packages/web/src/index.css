@@ -2208,7 +2208,7 @@ a {
   width: min(92vw, 440px);
   z-index: 50;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   padding: 11px 14px;
   border-radius: 14px;
@@ -2216,6 +2216,10 @@ a {
   border: 1px solid var(--border-strong);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
   cursor: pointer;
+}
+.toast-banner > svg {
+  margin-top: 2px;
+  flex-shrink: 0;
 }
 .toast-warning {
   border-color: var(--amber);
@@ -2234,10 +2238,15 @@ a {
 .toast-copy span {
   display: block;
   font-size: 12px;
+  line-height: 1.45;
+  margin-top: 2px;
   color: var(--text-muted);
+  white-space: normal;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .spin {

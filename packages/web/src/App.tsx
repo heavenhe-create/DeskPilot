@@ -130,9 +130,10 @@ export const App: React.FC = () => {
   const showToast = useCallback((banner: Omit<ToastBanner, 'id'>) => {
     const id = `${Date.now()}-${Math.random()}`;
     setToast({ id, ...banner });
+    const duration = banner.kind === 'error' ? 9000 : 5500;
     window.setTimeout(() => {
       setToast((cur) => (cur?.id === id ? null : cur));
-    }, 5500);
+    }, duration);
   }, []);
 
   const unsubscribeKey = useCallback((key: string | null) => {
